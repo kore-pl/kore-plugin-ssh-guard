@@ -3,6 +3,12 @@
 本仓库遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 
 
+## [0.5.3] - 2026-11-30
+
+### 修复
+
+- D4：`rollback-hardening` 发给内核账本回滚动作的 `target_prefix` 原样取 `dropInDir()`（带尾斜杠 `/etc/ssh/sshd_config.d/`），被内核 `validatePurgePath` 的 `filepath.Clean(path)==path` fail-closed 校验拒绝（400 E_INVALID），真机回滚端点全挂。现在插件侧对 `target_prefix` 单独 `filepath.Clean` 规范化后再发（`dropInDir()` 本身保持不变，仍用于拼实际 drop-in 文件路径）；内核防止 `..` 绕过的规范化语义不动，账本 `HasPrefix` 收口范围不变。新增单测锁定 `target_prefix` 无尾斜杠、等于 Clean 结果、fake ledgerFunc 与 UDS 假内核实收规范值，D2 既有断言全部保留。
+
 ## [0.5.2] - 2026-11-30
 
 ### 修复

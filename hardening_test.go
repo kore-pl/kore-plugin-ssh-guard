@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -165,8 +166,20 @@ func TestRollbackUsesLedgerRootAction(t *testing.T) {
 	if ch.req.Confirm != "admin-one-time-token" {
 		t.Fatalf("confirm 未转发：%+v", ch.req)
 	}
-	if ch.req.TargetPrefix != dropInDir() {
-		t.Fatalf("target_prefix=%q，期望 %q", ch.req.TargetPrefix, dropInDir())
+	// D4：target_prefix 必须是无尾斜杠的规范绝对路径（内核 validatePurgePath 要求
+	// filepath.Clean(path)==path）。dropInDir() 本身仍带尾斜杠供文件拼接用，
+	// 但发给内核的收口范围必须规范化，否则 400 E_INVALID。
+	wantPrefix := filepath.Clean(dropInDir())
+	if strings.HasSuffix(ch.req.TargetPrefix, "/") {
+		t.Fatalf("target_prefix 带尾斜杠会被内核拒绝：%q", ch.req.TargetPrefix)
+	}
+	if ch.req.TargetPrefix != wantPrefix || filepath.Clean(ch.req.TargetPrefix) != ch.req.TargetPrefix {
+		t.Fatalf("target_prefix=%q，期望规范值 %q", ch.req.TargetPrefix, wantPrefix)
+	}
+	// HasPrefix 收口范围不变：规范化前缀仍命中 apply 账本里的真实 drop-in 路径。
+	if !strings.HasPrefix(dropInDir()+dropInFileName, ch.req.TargetPrefix) {
+		t.Fatalf("规范化 target_prefix 不再覆盖 drop-in 文件：prefix=%q file=%q",
+			ch.req.TargetPrefix, dropInDir()+dropInFileName)
 	}
 	var got hardeningRollbackResult
 	parseHardeningResult(t, resp, &got)
@@ -292,6 +305,14 @@ func TestRollbackLedgerClientWiring(t *testing.T) {
 	}
 	if got.ActionID != ledgerActionExecute || got.Op != ledgerOpExecute || got.Confirm != "e2e-token" {
 		t.Fatalf("内核实收请求不符：%+v", got)
+	}
+	// D4：UDS 假内核同样断言收到规范化 target_prefix（无尾斜杠、Clean 自等），
+	// 与 fake ledgerFunc 断言口径一致，覆盖 rootaction_client.go 的真实请求体。
+	if strings.HasSuffix(got.TargetPrefix, "/") || filepath.Clean(got.TargetPrefix) != got.TargetPrefix {
+		t.Fatalf("内核实收 target_prefix 非规范值：%q", got.TargetPrefix)
+	}
+	if got.TargetPrefix != filepath.Clean(dropInDir()) {
+		t.Fatalf("内核实收 target_prefix=%q，期望 %q", got.TargetPrefix, filepath.Clean(dropInDir()))
 	}
 	var result hardeningRollbackResult
 	parseHardeningResult(t, resp, &result)

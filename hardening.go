@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/pengtang1024/kore/pkg/pluginapi"
@@ -155,10 +156,13 @@ func handleRollbackHardening(raw json.RawMessage, call ledgerFunc, response *plu
 		return hardeningRootUnavailable(ledgerActionExecute)
 	}
 	res, err := call(ledgerRequest{
-		ActionID:     ledgerActionExecute,
-		Op:           ledgerOpExecute,
-		Confirm:      confirm,
-		TargetPrefix: dropInDir(),
+		ActionID: ledgerActionExecute,
+		Op:       ledgerOpExecute,
+		Confirm:  confirm,
+		// D4：内核 validatePurgePath 要求 filepath.Clean(path)==path（防 `..` 绕过），
+		// dropInDir() 带尾斜杠会被 Clean 去掉 → 400 E_INVALID。此处规范化后再传；
+		// 只收口 target_prefix，不改 dropInDir()（它仍用于拼实际文件写入路径）。
+		TargetPrefix: filepath.Clean(dropInDir()),
 	})
 	if err != nil {
 		return ledgerChannelError(err)
