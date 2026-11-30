@@ -21,27 +21,27 @@ type capabilityManifest struct {
 	RootActions        []declaredRootAction `json:"root_actions"`
 }
 
-// expectedMethodCapabilities 是本仓 12 条方法级能力的唯一期望表：
-// 9 个业务方法（methods.go 的 businessVerb 白名单）+ 2 个配置面板契约方法 + 1 个白名单写方法。
+// expectedMethodCapabilities 是本仓 10 条方法级能力的唯一期望表：
+// 7 个受控方法（methods.go 的 businessVerb 白名单中声明的动词）+ 2 个配置面板契约方法
+// + 1 个白名单写方法；apply-hardening / rollback-hardening 虽仍可分发，但值与插件级
+// 默认 system:admin 相同，冗余声明已删，未声明自动回退插件级（授权语义不变）。
 //
 // 只读 6 条 → system:read（status / attempts / bans / ban.list / whitelist / suggest；config.get 同为只读）；
-// 写 5 条 → system:admin（ban.add / ban.remove / whitelist.add / whitelist.remove；config.set 同为写）。
+// 写 4 条 → system:admin（ban.add / ban.remove / whitelist.add / whitelist.remove；config.set 同为写）。
 // 分类错误的后果是把写权限降给只读会话，因此这张表也是"只读/写"分类的验收依据。
 var expectedMethodCapabilities = map[string]string{
-	"status":             "system:read",
-	"attempts":           "system:read",
-	"bans":               "system:read",
-	"suggest":            "system:read",
-	"ban.list":           "system:read",
-	"whitelist":          "system:read",
-	"ban.add":            "system:admin",
-	"ban.remove":         "system:admin",
-	"whitelist.add":      "system:admin",
-	"whitelist.remove":   "system:admin",
-	"config.get":         "system:read",
-	"config.set":         "system:admin",
-	"apply-hardening":    "system:admin",
-	"rollback-hardening": "system:admin",
+	"status":           "system:read",
+	"attempts":         "system:read",
+	"bans":             "system:read",
+	"suggest":          "system:read",
+	"ban.list":         "system:read",
+	"whitelist":        "system:read",
+	"ban.add":          "system:admin",
+	"ban.remove":       "system:admin",
+	"whitelist.add":    "system:admin",
+	"whitelist.remove": "system:admin",
+	"config.get":       "system:read",
+	"config.set":       "system:admin",
 }
 
 // privilegedCapabilitySet 是内核唯一白名单（internal/core/registry/validate.go）。
@@ -66,17 +66,19 @@ func loadCapabilityManifest(t *testing.T) capabilityManifest {
 }
 
 // TestMethodCapabilitiesMatchMethods 表驱动校验方法级能力声明与实现面一致：
-//   - 条数 = 12（9 业务 + 2 config + 1 whitelist 写），键域必须是 ssh-guard.<action>；
-//   - 每个键都能被 businessVerb 接受（声明 ⊆ 实现），且 businessVerb 白名单里的每个方法
-//     都有声明（实现 ⊆ 声明）；
+//   - 条数 = 10（7 受控业务动词 + 2 config + 1 whitelist 写），键域必须是 ssh-guard.<action>；
+//   - 每个键都能被 businessVerb 接受（声明 ⊆ 实现），且 expectedMethodCapabilities 里的
+//     每个方法都有声明（读写分类 ⊆ 声明）；
 //   - 值只能是 6 项特权能力，且只读/写分类与 expectedMethodCapabilities 一致。
+//   - 连字符动词（apply-hardening / rollback-hardening）不在此表：内核 methodActionPattern
+//     不接受连字符，且其能力等于插件级默认 system:admin，声明属冗余（删声明不改授权）。
 func TestMethodCapabilitiesMatchMethods(t *testing.T) {
 	m := loadCapabilityManifest(t)
 	if m.ID != "ssh-guard" {
 		t.Fatalf("info.json id=%q，期望 ssh-guard", m.ID)
 	}
 	if len(m.MethodCapabilities) != len(expectedMethodCapabilities) {
-		t.Fatalf("method_capabilities 声明 %d 条，期望 %d 条（9 业务方法 + config.get/set + whitelist 写）",
+		t.Fatalf("method_capabilities 声明 %d 条，期望 %d 条（7 受控业务动词 + config.get/set + whitelist 写）",
 			len(m.MethodCapabilities), len(expectedMethodCapabilities))
 	}
 	prefix := m.ID + "."
@@ -97,7 +99,7 @@ func TestMethodCapabilitiesMatchMethods(t *testing.T) {
 		}
 		declared[action] = capability
 	}
-	// 实现 ⊆ 声明：businessVerb 白名单里的方法一个都不能漏声明。
+	// 读写分类覆盖：expectedMethodCapabilities 里的方法一个都不能漏声明。
 	for action := range expectedMethodCapabilities {
 		if _, ok := businessVerb(action, m.ID); !ok {
 			t.Fatalf("businessVerb 不接受 %q，与期望表不一致", action)
@@ -115,6 +117,29 @@ func TestMethodCapabilitiesMatchMethods(t *testing.T) {
 	// 反向：未声明的动词不得被分发（防"实现了但没声明"与"声明了但没实现"两侧漂移）。
 	if _, ok := businessVerb("deploy", m.ID); ok {
 		t.Fatal("businessVerb 不应接受未声明的动词 deploy")
+	}
+}
+
+// TestMethodCapabilitiesNoHyphenatedMethods 锁住 D1c 修复：info.json 的 method_capabilities
+// 键不得含连字符——内核 registry 的 methodActionPattern 只接受 camelCase / snake_case，
+// 带连字符的键在真机安装时会被拒（先前 ssh-guard.apply-hardening / rollback-hardening
+// 曾触发该冲突，必须 repack 才能安装）。授权语义不变：这两个动词仍由 methods.go 分发，
+// 未声明时回退插件级 system:admin（与原先声明值相同）。
+func TestMethodCapabilitiesNoHyphenatedMethods(t *testing.T) {
+	m := loadCapabilityManifest(t)
+	for method := range m.MethodCapabilities {
+		action := strings.TrimPrefix(method, m.ID+".")
+		if strings.ContainsAny(action, "-") {
+			t.Fatalf("method_capabilities 键 %q 含连字符，内核 methodActionPattern 会拒绝安装", method)
+		}
+	}
+	for _, verb := range []string{"apply-hardening", "rollback-hardening"} {
+		if _, ok := businessVerb(verb, m.ID); !ok {
+			t.Fatalf("动词 %q 必须仍在 businessVerb 白名单中（删声明不改分发）", verb)
+		}
+		if _, ok := m.MethodCapabilities[m.ID+"."+verb]; ok {
+			t.Fatalf("动词 %q 的冗余 method_capabilities 声明必须删除", verb)
+		}
 	}
 }
 

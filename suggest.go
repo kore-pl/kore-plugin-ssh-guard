@@ -9,15 +9,17 @@ import (
 	"github.com/pengtang1024/kore/pkg/pluginapi"
 )
 
-// sshd 建议配置生成（降级方案 B）：只读渲染 + 风险提示 + 可复制命令，**绝不写宿主**。
+// sshd 建议配置生成（降级方案 B）：只读渲染 + 风险提示 + 可复制命令，**本方法绝不写宿主**。
 //
-// 为什么是"建议态"而不是自动下发：内核没有受控文件写原语，`sshd -t` 与
-// `systemctl reload sshd` 也不在 ADR-0022 的形状表里；插件以非 root 运行，
-// 直接写 /etc/ssh 既没权限也违反零侵入（ADR-0018/0023）。真机下发待 v1.1（需
-// ADR-0022 增补受控写原语）。本方法只生成文本与命令，dry_run 恒为 true。
+// 本方法保持"建议态"：只生成文本与命令，dry_run 恒为 true，供用户审阅/手工复制。
+// 受控下发已落地——内核 ADR-0028/0060 提供受控文件写原语，真正的写入由
+// ssh-guard.apply-hardening 经 info.json 的 root_actions 受控写完成（插件非 root，
+// 不进程内提权、不违反零侵入 ADR-0018/0023）；回滚走 ssh-guard.rollback-hardening
+// 的受控删除。apply/rollback 均不改 sshd 运行状态，下次 sshd 重载/重启才生效。
 
-// dropInPath 是建议写入的 drop-in 路径（Debian/Ubuntu 默认被主文件 Include）。
-const dropInPath = "/etc/ssh/sshd_config.d/kore.conf"
+// dropInPath 是建议写入的 drop-in 路径（Debian/Ubuntu 默认被主文件 Include），
+// 与 hardening.go 实际受控写入名一致。
+const dropInPath = "/etc/ssh/sshd_config.d/kore-ssh-guard-hardening.conf"
 
 // sshdConfigPath 是读取当前配置的路径；readSSHDConfig 可被单测替换以模拟可读/不可读。
 var (
@@ -161,14 +163,14 @@ func suggestRisks(p suggestParams) []riskItem {
 		risks = append(risks, riskItem{
 			Code: "disable_password_auth", Level: "high",
 			Message:  "禁用密码前确认：已配置可用密钥（authorized_keys）、且当前不是唯一密码会话；先另开一个密钥会话验证成功再 reload",
-			Rollback: "删除 kore.conf 中的 PasswordAuthentication 行（或删整个 drop-in / 恢复备份）后执行 sudo sshd -t && sudo systemctl reload sshd",
+			Rollback: "删除 kore-ssh-guard-hardening.conf 中的 PasswordAuthentication 行（或删整个 drop-in / 恢复备份）后执行 sudo sshd -t && sudo systemctl reload sshd",
 		})
 	}
 	if p.DisableRootLogin {
 		risks = append(risks, riskItem{
 			Code: "disable_root_login", Level: "medium",
 			Message:  "禁 root 前确认存在可登录、可 sudo 的普通用户；否则会失去管理入口",
-			Rollback: "删除 kore.conf 中的 PermitRootLogin 行（或删整个 drop-in / 恢复备份）后执行 sudo sshd -t && sudo systemctl reload sshd",
+			Rollback: "删除 kore-ssh-guard-hardening.conf 中的 PermitRootLogin 行（或删整个 drop-in / 恢复备份）后执行 sudo sshd -t && sudo systemctl reload sshd",
 		})
 	}
 	if p.MaxAuthTries > 0 {

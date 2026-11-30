@@ -105,7 +105,7 @@ func TestSuggestApplyCommandsNoPlaceholders(t *testing.T) {
 	stubCurrentConfig(t, "", errors.New("permission denied"))
 	got := invokeSuggest(t, `{"disable_password_auth":true,"port":2222}`)
 	joined := strings.Join(got.ApplyCommands, "\n")
-	for _, want := range []string{"cp -a /etc/ssh/sshd_config", "install -d -m 0755 /etc/ssh/sshd_config.d", "tee /etc/ssh/sshd_config.d/kore.conf", "sshd -t", "systemctl reload sshd", "PasswordAuthentication no", "Port 2222"} {
+	for _, want := range []string{"cp -a /etc/ssh/sshd_config", "install -d -m 0755 /etc/ssh/sshd_config.d", "tee /etc/ssh/sshd_config.d/kore-ssh-guard-hardening.conf", "sshd -t", "systemctl reload sshd", "PasswordAuthentication no", "Port 2222"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("apply_commands 缺少 %q:\n%s", want, joined)
 		}
@@ -124,6 +124,30 @@ func TestSuggestApplyCommandsNoPlaceholders(t *testing.T) {
 	}
 	if v := strings.Join(got.VerifyCommands, "\n"); !strings.Contains(v, "sshd -T") {
 		t.Fatalf("verify_commands 应使用 sshd -T: %s", v)
+	}
+}
+
+// TestSuggestDropInPathMatchesHardening 锁住 D3 修复：建议态文案里的 drop-in 路径/文件名
+// 必须与 hardening.go 实际受控写入的文件名一字不差（历史 kore.conf 是错误文案）。
+func TestSuggestDropInPathMatchesHardening(t *testing.T) {
+	want := "/etc/ssh/sshd_config.d/" + dropInFileName
+	if dropInPath != want {
+		t.Fatalf("dropInPath=%q，期望与实际写入名一致 %q", dropInPath, want)
+	}
+	stubCurrentConfig(t, "", errors.New("permission denied"))
+	got := invokeSuggest(t, `{"disable_password_auth":true,"disable_root_login":true}`)
+	for _, text := range []string{got.ConfigText, got.PathHint, strings.Join(got.ApplyCommands, "\n")} {
+		if !strings.Contains(text, dropInFileName) {
+			t.Fatalf("建议文案缺少实际写入文件名 %q: %s", dropInFileName, text)
+		}
+		if strings.Contains(text, "sshd_config.d/kore.conf") {
+			t.Fatalf("建议文案残留旧文件名 kore.conf: %s", text)
+		}
+	}
+	for _, risk := range got.Risk {
+		if strings.Contains(risk.Rollback, "删除 kore.conf") {
+			t.Fatalf("回滚文案残留旧文件名 kore.conf: %s", risk.Rollback)
+		}
 	}
 }
 

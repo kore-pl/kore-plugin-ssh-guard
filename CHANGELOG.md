@@ -3,6 +3,13 @@
 本仓库遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 
 
+## [0.5.1] - 2026-11-30
+
+### 修复
+
+- D1c：删除 `method_capabilities` 中两条带连字符的冗余键 `ssh-guard.apply-hardening` / `ssh-guard.rollback-hardening`。内核 registry 的 `methodActionPattern` 不接受连字符，旧声明导致真机安装被拒、必须 repack 绕过；两动词仍由 `methods.go` 分发，未声明回退插件级 `system:admin`（与原声明值相同），授权语义与前端调用均不变。新增单测锁定键不含连字符。
+- D3：统一 drop-in 文件名文案为实际写入值 `kore-ssh-guard-hardening.conf`（`hardening.go`）：`suggest.go` 的路径常量/头注释/风险回滚文案/命令示例与 `suggest_test.go` 期望串同步；`suggest` 仍是只读建议态，`apply`/`rollback` 走 ADR-0028/0060 受控写/删原语。新增单测锁定建议文案与写入名一致。
+
 ## [0.5.0] - 2026-11-28
 
 ### 新增（sshd drop-in 一键应用 / 回滚）
