@@ -2,10 +2,10 @@
   "id": "ssh-guard",
   "name": "SSH 加固插件",
   "description": "SSH 登录防护：审计 sshd 配置、按来源/规则管理封禁与解封、白名单防误封、统计登录失败来源；加固建议可生成并经受控写一键应用到 sshd_config.d drop-in（应用不等于重载，下次 sshd 重载生效），可按键本回滚",
-  "version": "0.5.3",
+  "version": "0.6.0",
   "protocol": "kore.plugin.v1",
   "lifecycle": "lazy",
-  "depth_level": "basic",
+  "depth_level": "production",
   "entry": "bin/ssh-guard",
   "capabilities": [
     "system:admin"
@@ -36,7 +36,7 @@
   "scenario_tags": [
     "sec"
   ],
-  "size_bytes": 2888339,
+  "size_bytes": 2888388,
   "requires_root": true,
   "root_actions": [
     {

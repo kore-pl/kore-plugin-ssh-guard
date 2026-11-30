@@ -3,6 +3,15 @@
 本仓库遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 
 
+## [0.6.0] - 2026-11-30
+
+### 变更（深度等级 basic → production）
+
+- `info.json` / `manifest.json`：`depth_level` 由 `basic` 升为 `production`，`version` `0.5.3` → `0.6.0`；`method_capabilities` 维持 12 项（`apply-hardening` / `rollback-hardening` 仍不声明，回退插件级 `system:admin`，授权语义不变，内核 `methodActionPattern` 拒连字符 key 的约束不动）。
+- `tests/fault/` 补齐四类故障注入（G-20 判据②）：受控写失败（内核 507 / 账本通道失败 / 账本 outcome=failed / 白名单落盘降级）、非法输入（15 条参数 fail-closed）、权限（无 root 通道 / 内核 403 / confirm 令牌不泄漏）、内核账本错误类（`not_found` / `rejected_unsafe` / 撤销中途失败 / 未知 outcome / 缺具名结果 / 协议 4xx 透传）与损坏本地 `changes.jsonl` 不被采信；合计 19 个测试函数（34 个运行用例）。
+- 新建 `tests/boundary/`（G-20 判据①）：并发（8 个实例并行 + 同会话 96 次并发调用，`t.Parallel` 驱动）、资源耗尽（超长帧 / 65 KiB 参数 / fd 有界）、异常输入（8 条非法输入精确错误码）、权限（只读面 / 无 root 通道 / confirm）；另补 sshd drop-in 边界：文件名 128 字符、正文 64 KiB 与底层 256 KiB 上限、指令 128 条 / 参数 4 项 / token 1024 字符、空文件与 CRLF、`target_prefix` `filepath.Clean` 等价；合计 13 个测试函数（29 个运行用例）。
+- 运行时行为不变：不修改加固/回滚逻辑、不新增 `root_action`、`requires_kore` 与协议形状不动；本次仅为质量等级晋升与门禁测试补齐。
+
 ## [0.5.3] - 2026-11-30
 
 ### 修复
