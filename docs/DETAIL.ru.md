@@ -6,7 +6,7 @@ kore's SSH hardening plugin: configuration audit + attack statistics + ban view.
 
 ## Protocol and compatibility
 
-Protocol `kore.plugin.v1`, `lifecycle=lazy`, `depth_level=basic`, `requires_kore >=0.1.0 <0.2.0`; the only third-party dependency is `github.com/pengtang1024/kore/pkg/pluginapi v0.1.3`.
+Protocol `kore.plugin.v1`, `lifecycle=lazy`, `depth_level=production`, `requires_kore >=0.1.0 <0.2.0`; the only third-party dependency is `github.com/pengtang1024/kore/pkg/pluginapi v0.1.3`.
 
 ## Main capabilities
 

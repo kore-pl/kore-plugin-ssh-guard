@@ -33,7 +33,7 @@ ADR-0028 的受控写**机制本体**（`WriteDeclared` + 备份 / 审计 fail-c
 - 能力 = SSH 登录审计 + fail2ban 封禁/解封 + 白名单自保 + 加固**建议态**（`suggest.go:12-20`：`dry_run` 恒 true，`config_text`/`apply_commands` 只生成文本、绝不写宿主）。
 - `info.json` 只有 3 条 fail2ban 命令型 `root_actions`，**无 `file_write` 声明**（`info.json:41-75`）；`method_capabilities` 12 条均为读/admin 方法，无加固写方法（`:13-26`）。
 - 前端 `kore/web/sshguard.js:40` 明写「加固建议：只生成建议，前端没有任何『应用』写操作」；suggest 面板 `:852-945`、`:1250` 纯只读展示。
-- `depth_level=basic`、`requires_kore=">=0.1.0 <0.2.0"`、`version=0.4.1`、go.mod 依赖 `pluginapi v0.1.3`（`info.json:5,8,28`；`go.mod`）。
+- `depth_level=production`、`requires_kore=">=0.1.0 <0.2.0"`、`version=0.4.1`、go.mod 依赖 `pluginapi v0.1.3`（`info.json:5,8,28`；`go.mod`）。
 
 ### 1.3 C12 隔离验证证明了什么、没证明什么
 

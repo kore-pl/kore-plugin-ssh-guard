@@ -2,7 +2,7 @@
 
 语言：[简体中文](docs/DETAIL.md) · [English](docs/DETAIL.en.md) · [Español](docs/DETAIL.es.md) · [Français](docs/DETAIL.fr.md) · [Deutsch](docs/DETAIL.de.md) · [Русский](docs/DETAIL.ru.md) · [Português](docs/DETAIL.pt.md)
 
-kore 的 **SSH 加固插件**（配置审计 + 攻击统计 + 封禁视图）。`info.json.depth_level = "basic"`、
+kore 的 **SSH 加固插件**（配置审计 + 攻击统计 + 封禁视图）。`info.json.depth_level = "production"`、
 `lifecycle = "lazy"`。0.2.0 完成 L1 → L1.5：从"注入文本审计骨架"升级为"真实日志统计 + 防护源检测 + root 动作声明"；
 0.2.1 修三项技术债：fail2ban 状态读取统一走 root 通道（声明不再空置）、路径口径统一为唯一绝对路径、
 `fail2ban-unbanip` 由不可逆改为可逆（恢复性动作不再强制一次性 confirm 令牌）。
@@ -224,14 +224,12 @@ make check   # gofmt → go vet → go test -timeout 200s
   通道客户端真实 UDS+HTTP 契约（bearer、action_id、退出码、错误体）、声明↔代码一致性
   （`info.json` 每条 root action 的 id 与 argv[0] 必须与代码常量逐字一致）、`irreversible`
   confirm 需求集合（status=false / banip=true / unbanip=false）与 manifest 版本防漂移。
-- `tests/fault/`：真实二进制 + UDS 的黑盒故障注入四类——`kill -9`、hello 超时、
-  垃圾帧（解码失败即断开）、超帧前缀（> 8 MiB 立即拒绝）。
-  磁盘满 / cgroup 超限等故障延 v1.1（基础级边界用例延后，核心路径可用）。
-- **深度等级 `basic`（0.3.1 起，与索引 / `security` 预设一致）**：上述四类只覆盖**会话与协议层**；
-  `suggest` / `status` / `attempts` / `bans` / `config.*` 等业务方法**零故障注入用例**。
-  升级为 `production` 需补齐方法级覆盖（`suggest` 的 kill / timeout / 磁盘只读各至少一类），
-  见 v1.1 计划。`suggest` 是只读建议方法（`dry_run` 恒 true，不写宿主），磁盘只读仅能验证
-  “读不到配置时降级并说明原因”，故其故障注入优先级低于封禁写路径。
+- `tests/fault/`：真实二进制 + UDS 的黑盒故障注入——`kill -9`、hello 超时、
+  垃圾帧（解码失败即断开）、超帧前缀（> 8 MiB 立即拒绝）；0.6.0 起补齐受控写失败、
+  非法输入、权限与内核账本错误类，G-20 判据②（故障注入）达标。
+- **深度等级 `production`（0.6.0 起，与索引 / `security` 预设一致）**：已升生产级
+  （含边界用例 + 故障注入）：`tests/fault/` 覆盖四类故障注入，`tests/boundary/` 覆盖
+  并发 / 资源耗尽 / 异常输入 / 权限四类边界；运行时不改加固与回滚逻辑。
 
 本地联调依赖**不提交**的 `go.work`（`use .` + `use ../kore/pkg/pluginapi`）；跨仓 `replace` 禁止写入 `go.mod`（G-17）。
 

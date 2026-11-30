@@ -6,7 +6,7 @@ kore 的 SSH 加固插件：配置审计 + 攻击统计 + 封禁视图。0.2.0 �
 
 ## 协议与兼容性
 
-协议 `kore.plugin.v1`，`lifecycle=lazy`，`depth_level=basic`，`requires_kore >=0.1.0 <0.2.0`；唯一第三方依赖 `github.com/pengtang1024/kore/pkg/pluginapi v0.1.3`。
+协议 `kore.plugin.v1`，`lifecycle=lazy`，`depth_level=production`，`requires_kore >=0.1.0 <0.2.0`；唯一第三方依赖 `github.com/pengtang1024/kore/pkg/pluginapi v0.1.3`。
 
 ## 主要能力
 

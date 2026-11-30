@@ -1,6 +1,6 @@
 # 贡献指南（CONTRIBUTING）
 
-本仓库是 **kore** 的「SSH 加固插件」插件：id `ssh-guard`，生命周期 `lazy`，深度等级 `basic`，协议 `kore.plugin.v1`，`requires_kore` 为 `>=0.1.0 <0.2.0`。它独立成仓：独立版本线、独立 CI（**少触发**：push main / tag `v*` / PR / 手动，2026-11-23 策略：CI 少执行）、独立发版。日常验证用本地 `make check`；发布前跑两次 `make dist` 核对 sha 一致。内核与协议仓库 `kore` 的改动不在本仓做。
+本仓库是 **kore** 的「SSH 加固插件」插件：id `ssh-guard`，生命周期 `lazy`，深度等级 `production`，协议 `kore.plugin.v1`，`requires_kore` 为 `>=0.1.0 <0.2.0`。它独立成仓：独立版本线、独立 CI（**少触发**：push main / tag `v*` / PR / 手动，2026-11-23 策略：CI 少执行）、独立发版。日常验证用本地 `make check`；发布前跑两次 `make dist` 核对 sha 一致。内核与协议仓库 `kore` 的改动不在本仓做。
 
 ## 1. 能改与不能改
 
@@ -53,7 +53,7 @@
 | --- | --- |
 | G-17 | 三件套齐备：`info.json`（含 `depends_on` / `conflicts` / `scenario_tags` / `size_bytes` / `requires_kore` / `depth_level` / `lifecycle`）、`Makefile` 的 `dist` 目标、`CHANGELOG.md` |
 | G-19 | 插件内**不写 ticker / 轮询 / 周期任务**：定时只来自内核 scheduler，插件侧用请求级 `context.WithTimeout` / `time.Timer` 并确保 `Stop()`；lazy 插件必须能真正空闲退出 |
-| G-20 | 深度等级如实声明：`production` 必须有 `tests/fault/` 故障注入用例，`basic` 不得被预设标为"开箱可用" |
+| G-20 | 深度等级如实声明：`production` 必须有 `tests/fault/` 故障注入用例；非 production 等级不得被预设标为"开箱可用" |
 | capabilities | 最小化：只声明真实需要的能力（`info.json.capabilities` 即全部授权面），不占用未使用的能力 |
 | socket | 插件 socket 由主壳创建、`chown kore-<id>`、权限 `0600`，只有本插件可读写；插件不得连接其他插件 socket，跨插件调用一律经内核 bus |
 
