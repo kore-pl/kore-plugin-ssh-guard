@@ -3,6 +3,14 @@
 本仓库遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 
 
+## [0.5.2] - 2026-11-30
+
+### 修复
+
+- D2：`ssh-guard.rollback-hardening` 改走内核 v0.1.12 通用账本回滚 root-action（`ledger-rollback-execute`），不再由插件读 `$KORE_STATE_DIR/changes.jsonl`（0600 root、低权不可读，C12 靠硬链接绕过，真实链路断）。插件只做显式定形请求（`action_id` / `op` / `confirm` / `target_prefix`），账本读取 / `purge_op` 校验 / 删除还原 / 记账全下沉内核；本地账本解析死代码（`readHardeningEntries` / `changeEntryView` / `purgeOpView` / `validateLedgerPurgeOp` / `validateLedgerPath`）已删除。
+- `confirm` 一次性令牌由前端在管理员会话取回后经 `params.confirm` 传入并原样转发；缺令牌显式 `E_UNAUTHORIZED`，内核 `not_found` / `rejected_unsafe` / `failed` 及协议错误 `code+hint` 原样保留，绝不伪造回滚成功。
+- `requires_kore` 下界提到 `>=0.1.12 <0.2.0`（通用账本回滚动作硬前置）；新增单测覆盖新通道请求形状 / confirm 转发 / 内核三类失败不伪造 / 毒 `KORE_STATE_DIR` 路径下不读本地账本 / UDS 端到端接线。
+
 ## [0.5.1] - 2026-11-30
 
 ### 修复

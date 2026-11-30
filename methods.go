@@ -69,7 +69,7 @@ func dispatch(request *pluginapi.Request, cfg *config, logger *slog.Logger) (*pl
 	case "apply-hardening":
 		perr = handleApplyHardening(request.Params, guardFileWrite, response)
 	case "rollback-hardening":
-		perr = handleRollbackHardening(guardFileDelete, response)
+		perr = handleRollbackHardening(request.Params, guardLedger, response)
 	default:
 		perr = notFound(verb)
 	}

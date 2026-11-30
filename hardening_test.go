@@ -2,8 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -120,90 +121,181 @@ func TestApplyFailClosed(t *testing.T) {
 	}
 }
 
-// TestRollbackReadsLedgerAndCallsControlledDelete 回滚必须按账本核对 purge_op 再经 file_delete 撤销。
-func TestRollbackReadsLedgerAndCallsControlledDelete(t *testing.T) {
-	dir := t.TempDir()
-	ledger := filepath.Join(dir, changesFileName)
-	entry := changeEntryView{
-		Plugin: "ssh-guard", Action: rootActionSSHDWrite, Target: dropInDir(), Reversible: true,
-		PurgeOp: &purgeOpView{Kind: purgeKindFileRemove, Args: []string{dropInDir() + dropInFileName}},
-	}
-	b, _ := json.Marshal(entry)
-	if err := os.WriteFile(ledger, append(b, '\n'), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("KORE_STATE_DIR", dir)
-	ch := &hardeningChan{}
+// ledgerChan 是通用账本回滚调用面的内存替身（不碰真实 UDS / root 通道）。
+type ledgerChan struct {
+	req  ledgerRequest
+	res  ledgerResponse
+	err  error
+	call int
+}
+
+func (c *ledgerChan) ledger(req ledgerRequest) (ledgerResponse, error) {
+	c.call++
+	c.req = req
+	return c.res, c.err
+}
+
+func rollbackParams(confirm string) json.RawMessage {
+	b, _ := json.Marshal(rollbackHardeningParams{Confirm: confirm})
+	return b
+}
+
+// TestRollbackUsesLedgerRootAction 回滚必须经通用 ledger-rollback-execute 通道：
+// action_id / op / confirm / target_prefix 四项显式断言；不再读 KORE_STATE_DIR/changes.jsonl。
+func TestRollbackUsesLedgerRootAction(t *testing.T) {
+	// 故意把 KORE_STATE_DIR 指向毒路径：新链路不得再依赖它（D2 坏链路已断）。
+	t.Setenv("KORE_STATE_DIR", "/nonexistent-should-never-be-read")
+	ch := &ledgerChan{res: ledgerResponse{
+		Executed: true,
+		Ledger: &ledgerResult{
+			Found: true, Outcome: ledgerOutcomeApplied, PurgeKind: "file.restore",
+			Hint: "回滚已完成。", Summary: "sshd-dropin-write",
+		},
+	}}
 	resp := &pluginapi.Response{Type: pluginapi.TypeResponse}
-	if perr := handleRollbackHardening(ch.del, resp); perr != nil {
+	if perr := handleRollbackHardening(rollbackParams("admin-one-time-token"), ch.ledger, resp); perr != nil {
 		t.Fatalf("回滚失败: %+v", perr)
+	}
+	if ch.call != 1 {
+		t.Fatalf("ledger 调用次数=%d，期望 1", ch.call)
+	}
+	if ch.req.ActionID != ledgerActionExecute || ch.req.Op != ledgerOpExecute {
+		t.Fatalf("ledger 请求动作形状=%+v", ch.req)
+	}
+	if ch.req.Confirm != "admin-one-time-token" {
+		t.Fatalf("confirm 未转发：%+v", ch.req)
+	}
+	if ch.req.TargetPrefix != dropInDir() {
+		t.Fatalf("target_prefix=%q，期望 %q", ch.req.TargetPrefix, dropInDir())
 	}
 	var got hardeningRollbackResult
 	parseHardeningResult(t, resp, &got)
-	if !got.RolledBack || got.LedgerPurgeOp != purgeKindFileRemove || !strings.Contains(got.Hint, "重载") {
+	if !got.RolledBack || got.LedgerPurgeOp != "file.restore" || !strings.Contains(got.Hint, "重载") {
 		t.Fatalf("回滚结果不符: %+v", got)
 	}
-	if len(ch.deleteCalls) != 1 || ch.deleteCalls[0].action != rootActionSSHDDelete || ch.deleteCalls[0].name != dropInFileName {
-		t.Fatalf("受控删除调用形状=%+v", ch.deleteCalls)
+	if got.File != dropInDir()+dropInFileName || !strings.Contains(got.Operation, ledgerActionExecute) {
+		t.Fatalf("回滚结果路径/动作不符: %+v", got)
 	}
 }
 
-// TestRollbackFailClosed 无账本 / 无条目 / 越界 purge_op / 无通道 均不得删除文件。
-func TestRollbackFailClosed(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("KORE_STATE_DIR", dir)
-	ch := &hardeningChan{}
-	check := func(wantCode string) {
-		t.Helper()
-		resp := &pluginapi.Response{Type: pluginapi.TypeResponse}
-		perr := handleRollbackHardening(ch.del, resp)
-		if perr == nil || perr.Code != wantCode {
-			t.Fatalf("期望 %s，得到 %+v", wantCode, perr)
-		}
-		if len(ch.deleteCalls) != 0 {
-			t.Fatalf("拒绝时不得调用删除通道：%+v", ch.deleteCalls)
-		}
-	}
-	check(pluginapi.E_INTERNAL) // 账本文件不存在
-	ledger := filepath.Join(dir, changesFileName)
-	if err := os.WriteFile(ledger, []byte("{bad json\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	check(pluginapi.E_NOTFOUND) // 没有本插件条目
-	entry := changeEntryView{Plugin: "ssh-guard", Action: rootActionSSHDWrite, Reversible: true,
-		PurgeOp: &purgeOpView{Kind: purgeKindFileRemove, Args: []string{"/etc/passwd"}}}
-	b, _ := json.Marshal(entry)
-	if err := os.WriteFile(ledger, append(b, '\n'), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	check(pluginapi.E_INVALID) // purge 目标越界
-	if err := os.WriteFile(ledger, []byte(`{"plugin":"ssh-guard","action":"sshd-dropin-write","reversible":true}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	check(pluginapi.E_INTERNAL) // 缺 purge_op
-}
-
-// TestLedgerPurgeOpValidation 逐条锁定账本回滚的形状判据（第二道门）。
-func TestLedgerPurgeOpValidation(t *testing.T) {
-	good := []*purgeOpView{
-		{Kind: purgeKindFileRemove, Args: []string{dropInDir() + dropInFileName}},
-		{Kind: purgeKindFileRestore, Args: []string{"/var/lib/kore/backups/x.conf", dropInDir() + dropInFileName}},
-	}
-	for _, op := range good {
-		if err := validateLedgerPurgeOp(op); err != nil {
-			t.Fatalf("合法 purge_op 被拒：%+v: %v", op, err)
-		}
-	}
-	bad := []*purgeOpView{
+// TestRollbackConfirmRequired 缺 confirm / 空白 confirm 都显式拒绝且不打内核。
+func TestRollbackConfirmRequired(t *testing.T) {
+	params := []json.RawMessage{
 		nil,
-		{Kind: "shell.exec", Args: []string{"rm -rf /"}},
-		{Kind: purgeKindFileRemove, Args: []string{"/etc/passwd"}},
-		{Kind: purgeKindFileRemove, Args: []string{dropInDir() + "a", dropInDir() + "b"}},
-		{Kind: purgeKindFileRestore, Args: []string{"/etc/shadow", "/etc/ssh/sshd_config"}},
+		json.RawMessage(`{}`),
+		json.RawMessage(`{"confirm":"   "}`),
 	}
-	for _, op := range bad {
-		if err := validateLedgerPurgeOp(op); err == nil {
-			t.Fatalf("非法 purge_op 被放行：%+v", op)
+	for _, raw := range params {
+		ch := &ledgerChan{}
+		resp := &pluginapi.Response{Type: pluginapi.TypeResponse}
+		perr := handleRollbackHardening(raw, ch.ledger, resp)
+		if perr == nil || perr.Code != pluginapi.E_UNAUTHORIZED {
+			t.Fatalf("params=%s 期望 E_UNAUTHORIZED，得到 %+v", string(raw), perr)
 		}
+		if ch.call != 0 {
+			t.Fatalf("缺令牌不得调用内核账本通道：%s", string(raw))
+		}
+		if resp.Result != nil {
+			t.Fatalf("拒绝时不应有结果体：%s", string(raw))
+		}
+	}
+}
+
+// TestRollbackInvalidParams 非对象 params 显式 E_INVALID，同样不打内核、不伪造成功。
+func TestRollbackInvalidParams(t *testing.T) {
+	for _, raw := range []json.RawMessage{json.RawMessage(`"not-object"`), json.RawMessage(`[1,2]`)} {
+		ch := &ledgerChan{}
+		resp := &pluginapi.Response{Type: pluginapi.TypeResponse}
+		perr := handleRollbackHardening(raw, ch.ledger, resp)
+		if perr == nil || perr.Code != pluginapi.E_INVALID {
+			t.Fatalf("params=%s 期望 E_INVALID，得到 %+v", string(raw), perr)
+		}
+		if ch.call != 0 || resp.Result != nil {
+			t.Fatalf("非法 params 不得调用内核或产生结果体：%s", string(raw))
+		}
+	}
+}
+
+// TestRollbackKernelFailuresNotFaked 内核 not_found / rejected_unsafe / failed /
+// 协议错误(code+hint) 均显式报错，绝不伪造 rolled_back=true。
+func TestRollbackKernelFailuresNotFaked(t *testing.T) {
+	cases := []struct {
+		name     string
+		res      ledgerResponse
+		err      error
+		wantCode string
+		wantHint string
+	}{
+		{"not_found", ledgerResponse{Executed: false, Ledger: &ledgerResult{
+			Outcome: ledgerOutcomeNotFound, Hint: "没有找到可回滚的变更，未做任何改动。"}},
+			nil, pluginapi.E_NOTFOUND, "没有找到可回滚的变更"},
+		{"rejected_unsafe", ledgerResponse{Executed: false, Ledger: &ledgerResult{
+			Outcome: ledgerOutcomeRejectedUnsafe, Hint: "回滚信息不安全，未做任何改动。"}},
+			nil, pluginapi.E_INVALID, "回滚信息不安全"},
+		{"failed", ledgerResponse{Executed: false, Ledger: &ledgerResult{
+			Outcome: ledgerOutcomeFailed, Hint: "回滚失败，目标可能仍保持原样。"}},
+			nil, pluginapi.E_UPSTREAM, "回滚失败"},
+		{"executed_mismatch", ledgerResponse{Executed: false, Ledger: &ledgerResult{
+			Outcome: ledgerOutcomeApplied}}, nil, pluginapi.E_UPSTREAM, ""},
+		{"nil_ledger", ledgerResponse{Executed: true}, nil, pluginapi.E_INTERNAL, ""},
+		{"protocol_error", ledgerResponse{}, &rootActionProtocolError{
+			Code: pluginapi.E_UPSTREAM, Message: "回滚执行失败", Hint: "请检查目标文件与备份"},
+			pluginapi.E_UPSTREAM, "请检查目标文件与备份"},
+		{"transport_error", ledgerResponse{}, errors.New("UDS dial failed"),
+			pluginapi.E_INTERNAL, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ch := &ledgerChan{res: c.res, err: c.err}
+			resp := &pluginapi.Response{Type: pluginapi.TypeResponse}
+			perr := handleRollbackHardening(rollbackParams("token"), ch.ledger, resp)
+			if perr == nil || perr.Code != c.wantCode {
+				t.Fatalf("期望 %s，得到 %+v", c.wantCode, perr)
+			}
+			if resp.Result != nil {
+				t.Fatalf("内核失败时不得伪造结果体：%s", string(resp.Result))
+			}
+			if c.wantHint != "" && !strings.Contains(string(perr.Detail), c.wantHint) {
+				t.Fatalf("内核 hint 未透传：detail=%s，want=%q", string(perr.Detail), c.wantHint)
+			}
+		})
+	}
+}
+
+// TestRollbackLedgerClientWiring 通过 UDS 假内核验证 ledgerFunc 真实请求体与
+// 内核 code+hint 的透传（端到端覆盖 rootaction_client.go 的 ledger 调用面）。
+func TestRollbackLedgerClientWiring(t *testing.T) {
+	var got ledgerRequest
+	socket := startKernelSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/plugins/ssh-guard/root-action" || r.Method != http.MethodPost {
+			t.Errorf("路径/方法不符：%s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer test-token" {
+			t.Errorf("bearer 缺失：%q", r.Header.Get("Authorization"))
+		}
+		var body ledgerRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("解析请求失败：%v", err)
+		}
+		got = body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"executed":true,"ledger":{"found":true,"entry_count":1,"outcome":"applied","purge_kind":"file.restore","hint":"回滚已完成。"}}`))
+	}))
+	setKernelEnv(t, socket)
+	call := ledgerFuncFromEnv()
+	if call == nil {
+		t.Fatal("ledgerFuncFromEnv 在无通道时不应为 nil（测试已注入 UDS 环境）")
+	}
+	resp := &pluginapi.Response{Type: pluginapi.TypeResponse}
+	if perr := handleRollbackHardening(rollbackParams("e2e-token"), call, resp); perr != nil {
+		t.Fatalf("回滚失败: %+v", perr)
+	}
+	if got.ActionID != ledgerActionExecute || got.Op != ledgerOpExecute || got.Confirm != "e2e-token" {
+		t.Fatalf("内核实收请求不符：%+v", got)
+	}
+	var result hardeningRollbackResult
+	parseHardeningResult(t, resp, &result)
+	if !result.RolledBack || result.LedgerPurgeOp != "file.restore" {
+		t.Fatalf("端到端结果不符：%+v", result)
 	}
 }
