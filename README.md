@@ -224,12 +224,17 @@ make check   # gofmt → go vet → go test -timeout 200s
   通道客户端真实 UDS+HTTP 契约（bearer、action_id、退出码、错误体）、声明↔代码一致性
   （`info.json` 每条 root action 的 id 与 argv[0] 必须与代码常量逐字一致）、`irreversible`
   confirm 需求集合（status=false / banip=true / unbanip=false）与 manifest 版本防漂移。
-- `tests/fault/`：真实二进制 + UDS 的黑盒故障注入——`kill -9`、hello 超时、
-  垃圾帧（解码失败即断开）、超帧前缀（> 8 MiB 立即拒绝）；0.6.0 起补齐受控写失败、
-  非法输入、权限与内核账本错误类，G-20 判据②（故障注入）达标。
-- **深度等级 `production`（0.6.0 起，与索引 / `security` 预设一致）**：已升生产级
-  （含边界用例 + 故障注入）：`tests/fault/` 覆盖四类故障注入，`tests/boundary/` 覆盖
-  并发 / 资源耗尽 / 异常输入 / 权限四类边界；运行时不改加固与回滚逻辑。
+- `tests/fault/`：真实二进制 + UDS 的黑盒故障注入。**故障类已测三类**：`kill -9`、hello 超时、
+  磁盘满（**合成故障**：UDS 桩回 507 + `E_UPSTREAM`，不是真实 `ENOSPC`）；另有垃圾帧（解码失败即断开）、
+  超帧前缀（> 8 MiB 立即拒绝）、受控写失败、非法输入、权限与内核账本错误类用例。
+- **cgroup 超限仍待补**：`tests/fault/cgroup_test.go` 在支持 systemd 用户委托的宿主上用
+  `systemd-run --user --scope` 跑 cgroup v2 `pids.max` 真限制（断言可读 runtime 错误 + 非 0 退出），
+  否则显式降级为 SIGKILL 合成桩模拟 OOM kill（只证明监控侧可读、不静默）；真实 `memory.max` OOM
+  与 `PLUGIN-CATALOG §6.1 ②`「四类各 1 次、行为符合 §8 DoD」判据**未验证，不得据此称四类齐备**。
+- **产品分级仍为「基础级」，不是生产级**：`depth_level = production`（0.6.0 起，与索引 / `security`
+  预设一致）只是**元数据轴**，不等于产品分级升级；由于故障四类未达标 + G14 真写宿主 `/etc/ssh` +
+  reload 未执行，产品名录维持 **18 生产级 / 2 基础级**（`ssh-guard` / `integrity`）。
+  `tests/boundary/` 覆盖并发 / 资源耗尽 / 异常输入 / 权限四类边界；运行时不改加固与回滚逻辑。
 
 本地联调依赖**不提交**的 `go.work`（`use .` + `use ../kore/pkg/pluginapi`）；跨仓 `replace` 禁止写入 `go.mod`（G-17）。
 
@@ -243,6 +248,8 @@ make check   # gofmt → go vet → go test -timeout 200s
   仅"提权成功路径的真机 e2e"仍依赖 root + systemd 环境（本仓单测用替身通道覆盖 argv 与回读）。
 - 封禁持久化视图与 fail2ban 联动策略配置（当前 config.set 不落盘）。
 - 生产级故障注入：方法级（`suggest` / `ban.*` 等）kill / timeout / 磁盘只读用例；以及预设"开箱可用"标记。
+- 真实 cgroup 超限：当前只有 cgroup v2 `pids.max` 真限制 + 显式标注的 OOM 合成桩，真实 `memory.max` OOM
+  与宿主级 cgroup 委托验证仍未做。
 
 <!-- oss:begin -->
 ## 开源与贡献

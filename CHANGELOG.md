@@ -3,14 +3,21 @@
 本仓库遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 
 
+## [未发布]
+
+### 修复（声明与事实对齐，task-98）
+
+- README / CHANGELOG 订正 0.6.0 的失实表述：故障注入实际是**三类已测 + cgroup 待补**（不是「四类齐备」）；`depth_level = production` 是**元数据轴**，产品分级仍为**基础级**（`PLUGIN-CATALOG §6.1 ②` 故障四类未达标 + G14 真写宿主未执行），名录维持 18 生产级 / 2 基础级。
+- 新增 `tests/fault/cgroup_test.go`：`real_pids_max` 在支持 systemd 用户委托的宿主上用 `systemd-run --user --scope --property=TasksMax=1` 把真实插件进程放进 cgroup v2 `pids.max` 限制，断言 stderr 给出可读 runtime 原因（`failed to create new OS thread`）且非 0 退出；`synthetic_oom_kill` 在请求确实停在内核通道时 SIGKILL 模拟 cgroup OOM kill，断言在途请求无成功响应、进程以 `SIGKILL` 退出。**合成桩不等于真实 cgroup 限制；真实 `memory.max` OOM 未覆盖，故不称四类齐备。**
+
 ## [0.6.0] - 2026-11-30
 
-### 变更（深度等级 basic → production）
+### 变更（元数据 `depth_level` basic → production；产品分级不变）
 
-- `info.json` / `manifest.json`：`depth_level` 由 `basic` 升为 `production`，`version` `0.5.3` → `0.6.0`；`method_capabilities` 维持 12 项（`apply-hardening` / `rollback-hardening` 仍不声明，回退插件级 `system:admin`，授权语义不变，内核 `methodActionPattern` 拒连字符 key 的约束不动）。
-- `tests/fault/` 补齐四类故障注入（G-20 判据②）：受控写失败（内核 507 / 账本通道失败 / 账本 outcome=failed / 白名单落盘降级）、非法输入（15 条参数 fail-closed）、权限（无 root 通道 / 内核 403 / confirm 令牌不泄漏）、内核账本错误类（`not_found` / `rejected_unsafe` / 撤销中途失败 / 未知 outcome / 缺具名结果 / 协议 4xx 透传）与损坏本地 `changes.jsonl` 不被采信；合计 19 个测试函数（34 个运行用例）。
+- `info.json` / `manifest.json`：`depth_level` 由 `basic` 升为 `production`（**元数据轴**，不等于产品分级），`version` `0.5.3` → `0.6.0`；`method_capabilities` 维持 12 项（`apply-hardening` / `rollback-hardening` 仍不声明，回退插件级 `system:admin`，授权语义不变，内核 `methodActionPattern` 拒连字符 key 的约束不动）。
+- `tests/fault/` 故障用例补齐（G-20 存在性门禁可过，**不等于** `PLUGIN-CATALOG §6.1 ②` 故障四类判据达标）：已测 `kill -9` / hello 超时 / 磁盘满（**合成故障**：UDS 桩 507，非真实 `ENOSPC`），另补受控写失败（内核 507 / 账本通道失败 / 账本 outcome=failed / 白名单落盘降级）、非法输入（15 条参数 fail-closed）、权限（无 root 通道 / 内核 403 / confirm 令牌不泄漏）、内核账本错误类（`not_found` / `rejected_unsafe` / 撤销中途失败 / 未知 outcome / 缺具名结果 / 协议 4xx 透传）与损坏本地 `changes.jsonl` 不被采信；合计 19 个测试函数（34 个运行用例）。**cgroup 超限仍待补**（见上方 [未发布] 的 `cgroup_test.go`）；真实 `memory.max` OOM 与「四类各 1 次、行为符合 §8 DoD」未验证，不得称四类齐备。
 - 新建 `tests/boundary/`（G-20 判据①）：并发（8 个实例并行 + 同会话 96 次并发调用，`t.Parallel` 驱动）、资源耗尽（超长帧 / 65 KiB 参数 / fd 有界）、异常输入（8 条非法输入精确错误码）、权限（只读面 / 无 root 通道 / confirm）；另补 sshd drop-in 边界：文件名 128 字符、正文 64 KiB 与底层 256 KiB 上限、指令 128 条 / 参数 4 项 / token 1024 字符、空文件与 CRLF、`target_prefix` `filepath.Clean` 等价；合计 13 个测试函数（29 个运行用例）。
-- 运行时行为不变：不修改加固/回滚逻辑、不新增 `root_action`、`requires_kore` 与协议形状不动；本次仅为质量等级晋升与门禁测试补齐。
+- 运行时行为不变：不修改加固/回滚逻辑、不新增 `root_action`、`requires_kore` 与协议形状不动；本次仅为**元数据轴调整与门禁测试补齐**，不是产品分级升级（产品名录维持 18 生产级 / 2 基础级）。
 
 ## [0.5.3] - 2026-11-30
 
