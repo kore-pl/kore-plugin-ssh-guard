@@ -30,7 +30,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -38,16 +37,17 @@ import (
 	"github.com/pengtang1024/kore/pkg/pluginapi"
 )
 
-// cgroupUnitSeq 让同一进程内的临时 scope 单元名唯一，避免重跑撞名。
-var cgroupUnitSeq atomic.Int64
-
 // cgroupScopeUnit 生成临时 scope 单元名（systemd 要求 .scope 后缀）。
-func cgroupScopeUnit(prefix string) string {
-	return fmt.Sprintf("sshg-cgroup-%s-%d-%d.scope", prefix, os.Getpid(), cgroupUnitSeq.Add(1))
+// 命名统一走 newFaultScopeUnit：前缀可枚举、可清理，并自动登记 reset-failed 收尾。
+func cgroupScopeUnit(t *testing.T, prefix string) string {
+	t.Helper()
+	unit := newFaultScopeUnit("cgroup-" + prefix)
+	registerFaultScopeCleanup(t, unit)
+	return faultScopeFullName(unit)
 }
 
 // realCgroupReason 返回真实 cgroup 路径不可用的原因；空串表示可用。
-func realCgroupReason() string {
+func realCgroupReason(t *testing.T) string {
 	run, err := exec.LookPath("systemd-run")
 	if err != nil {
 		return "找不到 systemd-run"
@@ -57,7 +57,7 @@ func realCgroupReason() string {
 		return "找不到 true 命令用于探测"
 	}
 	cmd := exec.Command(run, "--user", "--scope", "--quiet",
-		"--unit="+cgroupScopeUnit("probe"), "--property=TasksMax=1", "--", trueBin)
+		"--unit="+cgroupScopeUnit(t, "probe"), "--property=TasksMax=1", "--", trueBin)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -115,7 +115,7 @@ func TestCgroupLimitFault(t *testing.T) {
 // 判定口径：限制生效时 Go runtime 建线程失败，必须在 stderr 给出可读原因并以非 0 码退出；
 // exit 0 / 挂住 / 无输出都算"静默失败"，直接判失败。
 func testCgroupRealPidsMax(t *testing.T) {
-	if reason := realCgroupReason(); reason != "" {
+	if reason := realCgroupReason(t); reason != "" {
 		t.Skipf("真实 cgroup v2 限制不可用（%s）；本子用例不计入覆盖，合成桩见 synthetic_oom_kill", reason)
 	}
 	run, err := exec.LookPath("systemd-run")
@@ -131,7 +131,7 @@ func testCgroupRealPidsMax(t *testing.T) {
 	defer func() { _ = listener.Close() }()
 
 	cmd := exec.Command(run, "--user", "--scope", "--quiet",
-		"--unit="+cgroupScopeUnit("real"),
+		"--unit="+cgroupScopeUnit(t, "real"),
 		"--property=TasksMax=1",
 		"--",
 		buildPlugin(t),
@@ -228,7 +228,7 @@ func testCgroupSyntheticOOMKill(t *testing.T) {
 
 // realOOMScopeReason 探测"用户 scope + MemoryMax/MemorySwapMax/OOMPolicy"是否可用；
 // 空串表示可用。探测失败时打印原因原文，真实 OOM 子用例如实 skip。
-func realOOMScopeReason() string {
+func realOOMScopeReason(t *testing.T) string {
 	run, err := exec.LookPath("systemd-run")
 	if err != nil {
 		return "找不到 systemd-run"
@@ -238,7 +238,7 @@ func realOOMScopeReason() string {
 		return "找不到 true 命令用于探测"
 	}
 	cmd := exec.Command(run, "--user", "--scope", "--quiet",
-		"--unit="+cgroupScopeUnit("oomprobe"),
+		"--unit="+cgroupScopeUnit(t, "oomprobe"),
 		"--property=MemoryMax=32M", "--property=MemorySwapMax=0", "--property=OOMPolicy=continue",
 		"--", trueBin)
 	var stderr bytes.Buffer
@@ -288,7 +288,7 @@ func testCgroupRealMemoryOOM(t *testing.T) {
 	if os.Getenv(realFaultGateEnv) != "1" {
 		t.Skipf("KORE_REAL_FAULT≠1：真实 cgroup memory.max OOM 默认跳过（默认口径=合成可观测性，见 synthetic_oom_kill）；置 KORE_REAL_FAULT=1 后运行")
 	}
-	if reason := realOOMScopeReason(); reason != "" {
+	if reason := realOOMScopeReason(t); reason != "" {
 		t.Skipf("真实 cgroup memory.max OOM 不可用（%s）；本子用例不计入覆盖", reason)
 	}
 	run, err := exec.LookPath("systemd-run")
@@ -310,7 +310,7 @@ func testCgroupRealMemoryOOM(t *testing.T) {
 	}
 	defer func() { _ = listener.Close() }()
 
-	unit := cgroupScopeUnit("oom")
+	unit := cgroupScopeUnit(t, "oom")
 	journalSince := time.Now()
 	cmd := exec.Command(run, "--user", "--scope", "--quiet", "--unit="+unit,
 		"--property=MemoryMax=32M", "--property=MemorySwapMax=0", "--property=OOMPolicy=continue",

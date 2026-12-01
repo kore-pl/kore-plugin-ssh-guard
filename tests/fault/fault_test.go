@@ -40,6 +40,10 @@ func buildPlugin(t *testing.T) string {
 			buildErr = err
 			return
 		}
+		// 登记给 TestMain 统一清理：这里不能用 t.Cleanup——buildOnce 只跑一次，
+		// 首个用例结束时就把目录删掉会让后续用例读到已删除的二进制。
+		// 实测该目录此前每跑一次泄漏一项（/tmp/ssh-guard-fault-*）。
+		registerTempDirForCleanup(dir)
 		binPath = filepath.Join(dir, "ssh-guard")
 		cmd := exec.Command("go", "build", "-o", binPath, ".")
 		cmd.Dir = filepath.Join("..", "..")
