@@ -12,6 +12,11 @@
 //   - 只有 real_pids_max 是真实 cgroup 限制，且只压 pids 控制器，不覆盖 memory.max OOM；
 //   - synthetic_oom_kill 只证明"失败可观测"，不证明真实 cgroup 行为；
 //   - 两者都不构成本仓"故障四类齐备"或产品级升级的依据（task-98 / ssh-guard 判级审计）。
+//
+// 真实注入面（KORE_REAL_FAULT=1 门控，task-170 / ADR-0072 §7.1 的 v1.1 路径）：
+// real_memory_oom 用 systemd 用户 scope（MemoryMax=32M + MemorySwapMax=0 +
+// OOMPolicy=continue）触发**真实内核 OOM killer SIGKILL**，作为合成 OOM 分支的真实
+// 替代面；默认 skip 并打印原因，宿主能力不可用时同样如实 skip。
 package fault_test
 
 import (
@@ -98,9 +103,10 @@ func firstLine(s string) string {
 	return s
 }
 
-// TestCgroupLimitFault cgroup 超限故障注入：真实 pids.max 限制 + 合成 OOM 桩。
+// TestCgroupLimitFault cgroup 超限故障注入：真实 pids.max 限制 + 真实 memory.max OOM（门控）+ 合成 OOM 桩。
 func TestCgroupLimitFault(t *testing.T) {
 	t.Run("real_pids_max", testCgroupRealPidsMax)
+	t.Run("real_memory_oom", testCgroupRealMemoryOOM)
 	t.Run("synthetic_oom_kill", testCgroupSyntheticOOMKill)
 }
 
@@ -218,4 +224,218 @@ func testCgroupSyntheticOOMKill(t *testing.T) {
 		t.Fatalf("模拟 cgroup OOM kill 后在途请求返回了成功响应：%s", resp.Result)
 	}
 	t.Fatalf("模拟 cgroup OOM kill 后仍收到错误响应帧（场景未命中在途态）：%s", resp.Error.Message)
+}
+
+// realOOMScopeReason 探测"用户 scope + MemoryMax/MemorySwapMax/OOMPolicy"是否可用；
+// 空串表示可用。探测失败时打印原因原文，真实 OOM 子用例如实 skip。
+func realOOMScopeReason() string {
+	run, err := exec.LookPath("systemd-run")
+	if err != nil {
+		return "找不到 systemd-run"
+	}
+	trueBin, err := exec.LookPath("true")
+	if err != nil {
+		return "找不到 true 命令用于探测"
+	}
+	cmd := exec.Command(run, "--user", "--scope", "--quiet",
+		"--unit="+cgroupScopeUnit("oomprobe"),
+		"--property=MemoryMax=32M", "--property=MemorySwapMax=0", "--property=OOMPolicy=continue",
+		"--", trueBin)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Sprintf("systemd 用户 scope（MemoryMax/MemorySwapMax/OOMPolicy）探测失败：%v（stderr=%s）",
+			err, strings.TrimSpace(stderr.String()))
+	}
+	return ""
+}
+
+// overrideEnv 先从 base 剔除 dropKeys 里的键（不设新值，用于剔除宿主残留），再追加
+// kv 覆盖项：全程不依赖重复键的 libc 语义。
+func overrideEnv(base []string, dropKeys []string, kv ...string) []string {
+	out := make([]string, 0, len(base)+len(kv))
+	for _, item := range base {
+		dup := false
+		for _, key := range dropKeys {
+			if strings.HasPrefix(item, key+"=") {
+				dup = true
+				break
+			}
+		}
+		for _, pair := range kv {
+			if key, _, _ := strings.Cut(pair, "="); strings.HasPrefix(item, key+"=") {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, item)
+		}
+	}
+	return append(out, kv...)
+}
+
+// testCgroupRealMemoryOOM 真实内核 memory.max OOM（合成 OOM 分支的真实替代面，门控）：
+// systemd 用户 scope（MemoryMax=32M + MemorySwapMax=0 + OOMPolicy=continue）把真实插件
+// 进程放进真实 cgroup v2 内存上限；GOGC=off 关闭收集器 + 6 MiB 白名单载荷持续分配，
+// 迫使进程 RSS 越过内核 memory.max，由**内核 OOM killer** SIGKILL——测试全程不向进程
+// 发送任何信号，SIGKILL 只可能来自内核 OOM。
+//
+// 判定：Signaled()==SIGKILL（非 exit 0、非其他信号）+ 用户 journal 的 kernel OOM
+// killer 记录（journaling 可用时硬断言）+ kill 后在途请求无成功响应帧（与
+// synthetic_oom_kill 同一可观测口径）。
+func testCgroupRealMemoryOOM(t *testing.T) {
+	if os.Getenv(realFaultGateEnv) != "1" {
+		t.Skipf("KORE_REAL_FAULT≠1：真实 cgroup memory.max OOM 默认跳过（默认口径=合成可观测性，见 synthetic_oom_kill）；置 KORE_REAL_FAULT=1 后运行")
+	}
+	if reason := realOOMScopeReason(); reason != "" {
+		t.Skipf("真实 cgroup memory.max OOM 不可用（%s）；本子用例不计入覆盖", reason)
+	}
+	run, err := exec.LookPath("systemd-run")
+	if err != nil {
+		t.Fatalf("探测通过但找不到 systemd-run：%v", err)
+	}
+	bin := buildPlugin(t)
+
+	// 短 socket 基目录：不拼测试名，隔离宿主 GOTMPDIR 长度（ADR-0072 §2.3 的 UDS 108B 防线）。
+	sockDir, err := os.MkdirTemp("", "sshg-oom-")
+	if err != nil {
+		t.Fatalf("创建短路径 socket 目录失败: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "kore.sock")
+	listener, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("监听 UDS 失败: %v", err)
+	}
+	defer func() { _ = listener.Close() }()
+
+	unit := cgroupScopeUnit("oom")
+	journalSince := time.Now()
+	cmd := exec.Command(run, "--user", "--scope", "--quiet", "--unit="+unit,
+		"--property=MemoryMax=32M", "--property=MemorySwapMax=0", "--property=OOMPolicy=continue",
+		"--", bin)
+	// GOGC=off：收集器关闭使分配单调累积，迫使 RSS 越过真实 memory.max；
+	// kill 语义仍完全由内核决定（测试零信号注入）。剔除宿主可能残留的 GOMEMLIMIT，
+	// 防止软内存上限让收集器提前介入、掩盖真实内核 OOM。
+	cmd.Env = overrideEnv(pluginEnv(
+		"KORE_PLUGIN_SOCK="+sock,
+		"KORE_PLUGIN_ID=ssh-guard",
+		"KORE_LOG_LEVEL=error",
+	), []string{"GOMEMLIMIT"}, "GOGC=off")
+	var stderr bytes.Buffer
+	cmd.Stdout = io.Discard
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("在 MemoryMax scope 中启动插件失败: %v", err)
+	}
+	_ = listener.(*net.UnixListener).SetDeadline(time.Now().Add(10 * time.Second))
+	conn, err := listener.Accept()
+	if err != nil {
+		_ = cmd.Process.Kill()
+		t.Fatalf("接受插件连接失败: %v（stderr=%q）", err, stderr.String())
+	}
+	h := &pluginHarness{cmd: cmd, conn: conn}
+	t.Cleanup(func() {
+		_ = conn.Close()
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+		}
+		_, _ = cmd.Process.Wait()
+	})
+	handshakeHello(t, h)
+
+	// 分配驱动：每次请求携带 6 MiB note 载荷（≤ MaxFrameSize=8 MiB），
+	// 插件侧帧读取 + 参数解析各复制一份 → 每调用 ≥12 MiB 分配量。
+	const oomPayloadBytes = 6 << 20
+	huge := strings.Repeat("A", oomPayloadBytes)
+	for attempt := 1; attempt <= 10; attempt++ {
+		params := fmt.Sprintf(`{"ip":"203.0.113.%d","note":"%s"}`, attempt, huge)
+		req := &pluginapi.Request{
+			Type:   pluginapi.TypeRequest,
+			ID:     "id-oom-" + fmt.Sprint(attempt),
+			ReqID:  "r-oom-" + fmt.Sprint(attempt),
+			Method: "ssh-guard.whitelist.add",
+			Params: json.RawMessage(params),
+		}
+		if werr := pluginapi.WriteJSON(h.conn, req); werr != nil {
+			t.Logf("第 %d 次分配驱动时进程已死（写失败=%v）", attempt, werr)
+			break
+		}
+		_ = h.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		payload, rerr := pluginapi.ReadFrame(h.conn, pluginapi.MaxFrameSize)
+		if rerr != nil {
+			t.Logf("第 %d 次分配驱动时进程已死（读失败=%v）", attempt, rerr)
+			break
+		}
+		env, derr := pluginapi.DecodeFrame(payload)
+		if derr != nil {
+			t.Fatalf("分配驱动阶段收到不可解码帧: %v", derr)
+		}
+		if resp, ok := env.(*pluginapi.Response); ok && resp.Error != nil {
+			// 存活期间的失败响应合法（如重复 IP），不构成失败；继续驱动分配。
+			t.Logf("第 %d 次请求返回存活期错误响应（%s），继续驱动", attempt, resp.Error.Code)
+		}
+	}
+
+	// 终态：非 0/信号退出 + SIGKILL。挂住 = 静默失败，直接判失败。
+	exited, waitErr := waitExit(h.cmd, 15*time.Second)
+	if !exited {
+		_ = h.cmd.Process.Kill()
+		t.Fatalf("MemoryMax=32M + GOGC=off 持续分配下，插件未被内核 OOM 杀死（挂住=静默失败），stderr=%q", stderr.String())
+	}
+	if sig := killSignal(waitErr); sig != syscall.SIGKILL {
+		t.Fatalf("真实 cgroup MemoryMax OOM 后退出信号=%v（err=%v），期望内核 OOM killer 的 SIGKILL", sig, waitErr)
+	}
+	t.Logf("真实 memory.max OOM：内核 OOM killer SIGKILL 命中 · err=%v · stderr 首行=%q",
+		waitErr, firstLine(stderr.String()))
+
+	// kill 后在途请求不得有成功响应帧（与 synthetic_oom_kill 同一口径的可观测性断言）。
+	_ = h.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	payload, rerr := pluginapi.ReadFrame(h.conn, pluginapi.MaxFrameSize)
+	if rerr != nil {
+		t.Logf("真实 oom kill：在途请求无响应帧（读取失败=%v）· 进程 SIGKILL 退出", rerr)
+	} else {
+		env, derr := pluginapi.DecodeFrame(payload)
+		if derr != nil {
+			t.Fatalf("内核 OOM kill 后收到不可解码帧：%v", derr)
+		}
+		resp, ok := env.(*pluginapi.Response)
+		if !ok {
+			t.Fatalf("内核 OOM kill 后收到非响应帧：%T", env)
+		}
+		if resp.Error == nil {
+			t.Fatalf("内核 OOM kill 后在途请求返回了成功响应：%s", resp.Result)
+		}
+		t.Fatalf("内核 OOM kill 后仍收到错误响应帧（场景未命中在途态）：%s", resp.Error.Message)
+	}
+
+	// 内核侧后验证据：用户管理器 journal 记录 kernel OOM killer 命中该单元。
+	oomJournalEvidence(t, unit, journalSince)
+}
+
+// oomJournalEvidence 读取该 scope 单元的用户 journal，核对 systemd 用户管理器的内核
+// OOM 记录（"The kernel OOM killer killed some processes in this unit."）。
+// journaling 完全不可用时不判失败（SIGKILL + 全程零信号注入仍是判据）；有单元记录
+// 但缺 OOM 行视为证据链断裂，判失败——防止把其他来源的 SIGKILL 误记成内核 OOM。
+func oomJournalEvidence(t *testing.T, unit string, since time.Time) {
+	t.Helper()
+	var text string
+	for try := 0; try < 3; try++ {
+		out, err := exec.Command("journalctl", "--user", "-u", unit,
+			"--since", since.Local().Format("2006-01-02 15:04:05"), "--no-pager").CombinedOutput()
+		text = string(out)
+		if err == nil && strings.Contains(text, "Started") {
+			break
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	if !strings.Contains(text, "Started") {
+		t.Logf("单元在用户 journal 无记录（journaling 未启用/未持久化）：SIGKILL+零信号注入为判据")
+		return
+	}
+	if !strings.Contains(text, "kernel OOM killer") {
+		t.Fatalf("用户 journal 有单元记录但缺 kernel OOM killer 行，SIGKILL 来源存疑：\n%s", tailLines(text, 20))
+	}
+	t.Logf("内核侧证据：用户 journal 记录 kernel OOM killer 命中该单元 %s", unit)
 }
