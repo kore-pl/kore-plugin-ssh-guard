@@ -21,13 +21,13 @@ type capabilityManifest struct {
 	RootActions        []declaredRootAction `json:"root_actions"`
 }
 
-// expectedMethodCapabilities 是本仓 10 条方法级能力的唯一期望表：
-// 7 个受控方法（methods.go 的 businessVerb 白名单中声明的动词）+ 2 个配置面板契约方法
-// + 1 个白名单写方法；apply-hardening / rollback-hardening 虽仍可分发，但值与插件级
-// 默认 system:admin 相同，冗余声明已删，未声明自动回退插件级（授权语义不变）。
-//
-// 只读 6 条 → system:read（status / attempts / bans / ban.list / whitelist / suggest；config.get 同为只读）；
-// 写 4 条 → system:admin（ban.add / ban.remove / whitelist.add / whitelist.remove；config.set 同为写）。
+// expectedMethodCapabilities 是本仓 13 条方法级能力的唯一期望表：
+// 只读 8 条 → system:read（status / attempts / bans / ban.list / whitelist / suggest /
+// config.get / environment）；写 5 条 → system:admin（ban.add / ban.remove /
+// whitelist.add / whitelist.remove / config.set）。
+// apply-hardening / rollback-hardening 虽仍可分发，但值与插件级默认 system:admin 相同，
+// 冗余声明已删，未声明自动回退插件级（授权语义不变）；environment 为只读盘点，故意声明
+// system:read 以免回退到插件级 admin。
 // 分类错误的后果是把写权限降给只读会话，因此这张表也是"只读/写"分类的验收依据。
 var expectedMethodCapabilities = map[string]string{
 	"status":           "system:read",
@@ -42,6 +42,7 @@ var expectedMethodCapabilities = map[string]string{
 	"whitelist.remove": "system:admin",
 	"config.get":       "system:read",
 	"config.set":       "system:admin",
+	"environment":      "system:read",
 }
 
 // privilegedCapabilitySet 是内核唯一白名单（internal/core/registry/validate.go）。
@@ -66,7 +67,7 @@ func loadCapabilityManifest(t *testing.T) capabilityManifest {
 }
 
 // TestMethodCapabilitiesMatchMethods 表驱动校验方法级能力声明与实现面一致：
-//   - 条数 = 10（7 受控业务动词 + 2 config + 1 whitelist 写），键域必须是 ssh-guard.<action>；
+//   - 条数与 expectedMethodCapabilities 一致（含只读 environment），键域必须是 ssh-guard.<action>；
 //   - 每个键都能被 businessVerb 接受（声明 ⊆ 实现），且 expectedMethodCapabilities 里的
 //     每个方法都有声明（读写分类 ⊆ 声明）；
 //   - 值只能是 6 项特权能力，且只读/写分类与 expectedMethodCapabilities 一致。
@@ -78,7 +79,7 @@ func TestMethodCapabilitiesMatchMethods(t *testing.T) {
 		t.Fatalf("info.json id=%q，期望 ssh-guard", m.ID)
 	}
 	if len(m.MethodCapabilities) != len(expectedMethodCapabilities) {
-		t.Fatalf("method_capabilities 声明 %d 条，期望 %d 条（7 受控业务动词 + config.get/set + whitelist 写）",
+		t.Fatalf("method_capabilities 声明 %d 条，期望 %d 条（只读 8 + 写 5）",
 			len(m.MethodCapabilities), len(expectedMethodCapabilities))
 	}
 	prefix := m.ID + "."

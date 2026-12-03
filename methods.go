@@ -70,6 +70,8 @@ func dispatch(request *pluginapi.Request, cfg *config, logger *slog.Logger) (*pl
 		perr = handleApplyHardening(request.Params, guardFileWrite, response)
 	case "rollback-hardening":
 		perr = handleRollbackHardening(request.Params, guardLedger, response)
+	case "environment":
+		perr = handleEnvironment(response)
 	default:
 		perr = notFound(verb)
 	}
@@ -85,7 +87,7 @@ func businessVerb(method, id string) (string, bool) {
 	verb := strings.TrimPrefix(method, id+".")
 	switch verb {
 	case "status", "attempts", "bans", "config.get", "config.set", "ban.list", "ban.add", "ban.remove", "suggest",
-		"whitelist", "whitelist.add", "whitelist.remove", "apply-hardening", "rollback-hardening":
+		"whitelist", "whitelist.add", "whitelist.remove", "apply-hardening", "rollback-hardening", "environment":
 		return verb, true
 	default:
 		return "", false

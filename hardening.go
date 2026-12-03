@@ -1,11 +1,18 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pengtang1024/kore/pkg/pluginapi"
 )
@@ -28,19 +35,36 @@ const (
 	// maxDropInContentBytes 与 info.json 的 file_write.max_bytes 一致（插件侧自收紧，
 	// 内核侧还会按协议类别与声明独立复核）。
 	maxDropInContentBytes = 64 << 10
+
+	// sshd 校验入口与探测超时。sshd 不在内核 RootCommandPolicies 里，
+	// 因此校验必须在插件进程内以非 root 只读方式执行（不新增提权形状）。
+	defaultSSHDInput   = "/usr/sbin/sshd"
+	defaultKeygenInput = "/usr/bin/ssh-keygen"
+	sshdCheckKeyName   = ".kore-sshd-check-key"
+	sshdProbeTimeout   = 8 * time.Second
 )
 
-// guardFileWrite 是内核受控写调用面；guardLedger 是内核通用账本回滚调用面。
-// nil = 通道未注入。与 guardRootAction 同口径的注入点，便于单测替身（不碰真实 root 通道）。
+// guardFileWrite 是内核受控写调用面；guardFileDelete 是受控删除调用面（自动回滚用）；
+// guardLedger 是内核通用账本回滚调用面。nil = 通道未注入，便于单测替身。
 var (
-	guardFileWrite fileWriteFunc = fileWriteFuncFromEnv()
-	guardLedger    ledgerFunc    = ledgerFuncFromEnv()
+	guardFileWrite  fileWriteFunc  = fileWriteFuncFromEnv()
+	guardFileDelete fileDeleteFunc = fileDeleteFuncFromEnv()
+	guardLedger     ledgerFunc     = ledgerFuncFromEnv()
+
+	// sshd 校验三件套，单测可整体替换（不碰真实 sshd / 宿主配置）。
+	sshdBinary        = defaultSSHDInput
+	sshKeygen         = defaultKeygenInput
+	sshdValidateDrop  = validateFragmentWithSSHD
+	sshdEffectiveDump = effectiveSSHDConfig
+	// snapshotDropInFile 记录写入前 drop-in 状态，单测可替换以脱离真实 /etc/ssh。
+	snapshotDropInFile = snapshotDropIn
 )
 
 // hardeningHintDetail 是错误 detail 的机器可读形状（显式定形，G-24）。
 type hardeningHintDetail struct {
 	Hint       string `json:"hint"`
 	RootAction string `json:"root_action,omitempty"`
+	RolledBack bool   `json:"rolled_back,omitempty"`
 }
 
 // hardeningApplyParams 与 suggestParams 同字段：只复用 suggest 的渲染路径。
@@ -58,6 +82,11 @@ type hardeningApplyResult struct {
 	ReloadHint  string     `json:"reload_hint"`
 	SessionHint string     `json:"session_hint"`
 	Rollback    string     `json:"rollback"`
+	// 真实 sshd 校验证据：precheck=写前 sshd -t 结论，verify_note=写后 sshd -T 结论。
+	Verified   bool   `json:"verified"`
+	VerifyNote string `json:"verify_note,omitempty"`
+	Precheck   string `json:"precheck,omitempty"`
+	RolledBack bool   `json:"rolled_back"`
 }
 
 // hardeningRollbackResult 是 rollback-hardening 的结构化结果。
@@ -95,9 +124,22 @@ func handleApplyHardening(raw json.RawMessage, call fileWriteFunc, response *plu
 	if len(content) > maxDropInContentBytes {
 		return invalidParam(fmt.Sprintf("加固片段 %d 字节超过 %d 字节上限", len(content), maxDropInContentBytes))
 	}
+	// 写前真实语法门：sshd -t 失败则零写入。sshd 不可用时如实标注「跳过」，
+	// 不把「工具缺失」伪装成「校验通过」。
+	pre := sshdValidateDrop(content)
+	precheck := "sshd -t 通过"
+	if !pre.Supported {
+		precheck = "跳过写前校验：" + pre.Reason
+	} else if pre.ExitCode != 0 {
+		return &pluginapi.Error{Code: pluginapi.E_UPSTREAM,
+			Message: fmt.Sprintf("写前 sshd -t 校验失败（exit_code=%d），未写入任何文件", pre.ExitCode),
+			Detail:  hardeningDetail(rootActionSSHDWrite, "sshd 拒绝该片段："+truncateText(pre.Output, 800)+"；请修正加固项后重试。")}
+	}
 	if call == nil {
 		return hardeningRootUnavailable(rootActionSSHDWrite)
 	}
+	// 记录写入前状态，供写后复核失败时精确回滚（恢复原字节或删除新文件）。
+	before, existed, readable := snapshotDropInFile()
 	out, err := call(rootActionSSHDWrite, dropInFileName, content)
 	if err != nil {
 		return hardeningChannelError(rootActionSSHDWrite, err)
@@ -106,6 +148,23 @@ func handleApplyHardening(raw json.RawMessage, call fileWriteFunc, response *plu
 		return &pluginapi.Error{Code: pluginapi.E_UPSTREAM,
 			Message: fmt.Sprintf("受控写 %s 失败（exit_code=%d）：%s", rootActionSSHDWrite, out.ExitCode, strings.TrimSpace(out.Stderr)),
 			Detail:  hardeningDetail(rootActionSSHDWrite, "查看内核审计与变更账本确认是否落盘；失败不要盲目重试覆盖。")}
+	}
+	verified, verifyNote, rbErr := verifyAndRollback(p, before, existed, readable)
+	if rbErr != nil {
+		return &pluginapi.Error{Code: pluginapi.E_UPSTREAM,
+			Message: "写入后 sshd 生效值复核失败，且自动回滚未完成：" + rbErr.Error(),
+			Detail:  hardeningDetail(rootActionSSHDWrite, "请立即调用 rollback-hardening（需管理员一次性令牌）按账本回滚，并保留当前 SSH 会话；不要关闭终端。")}
+	}
+	if !verified && strings.HasPrefix(verifyNote, "写后") {
+		// 复核失败但已成功回滚：不返回 applied=true，避免 UI 误报「加固成功」。
+		detail, _ := json.Marshal(hardeningHintDetail{
+			Hint:       "drop-in 已恢复写入前状态；请检查主配置 Include 位置或调整加固项后重试。",
+			RootAction: rootActionSSHDWrite,
+			RolledBack: true,
+		})
+		return &pluginapi.Error{Code: pluginapi.E_UPSTREAM,
+			Message: "写入后复核未通过，已自动回滚：" + verifyNote,
+			Detail:  detail}
 	}
 	_, currentText, readErr := inspectCurrentConfig()
 	var diff []diffItem
@@ -122,8 +181,261 @@ func handleApplyHardening(raw json.RawMessage, call fileWriteFunc, response *plu
 		ReloadHint:  "应用只写入配置片段，不重载 sshd：新设置下次 sshd 重载/重启后才生效。",
 		SessionHint: "请保留当前密钥登录会话、不要关闭终端；另开一个会话验证密钥可登录后再自行 reload。",
 		Rollback:    "可在加固面板点「回滚」，由内核按账本记录的结构化回滚动作撤销本次写入（需管理员会话签发的一次性令牌）。",
+		Verified:    verified,
+		VerifyNote:  verifyNote,
+		Precheck:    precheck,
+		RolledBack:  false,
 	})
 	return nil
+}
+
+// sshdCheckResult 是一次 sshd 探测的结构化结论；Supported=false 表示工具缺失或无法准备，
+// 此时 Reason 必须写明原因，调用方不得把它当作「校验通过」。
+type sshdCheckResult struct {
+	Supported bool
+	ExitCode  int
+	Output    string
+	Reason    string
+}
+
+// runSSHDProbe 以超时方式运行 sshd/ssh-keygen，返回退出码与合并输出。
+func runSSHDProbe(bin string, args ...string) (int, string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), sshdProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := cmd.Run()
+	if ctx.Err() == context.DeadlineExceeded {
+		return -1, buf.String(), fmt.Errorf("执行超时（%s）", sshdProbeTimeout)
+	}
+	if err == nil {
+		return 0, buf.String(), nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode(), buf.String(), nil
+	}
+	return -1, buf.String(), err
+}
+
+// checkHostKey 生成/复用一个仅供 sshd -t/-T 校验用的临时主机密钥。
+// 非 root 执行 sshd 时必须带 -h，否则会因 no hostkeys available 失败。
+func checkHostKey() (string, error) {
+	dir := strings.TrimSpace(os.Getenv("KORE_PLUGIN_DATA"))
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	key := filepath.Join(dir, sshdCheckKeyName)
+	if st, err := os.Stat(key); err == nil && !st.IsDir() {
+		return key, nil
+	}
+	code, out, err := runSSHDProbe(sshKeygen, "-q", "-t", "ed25519", "-N", "", "-f", key)
+	if err != nil {
+		return "", err
+	}
+	if code != 0 {
+		return "", fmt.Errorf("ssh-keygen exit_code=%d：%s", code, strings.TrimSpace(out))
+	}
+	return key, nil
+}
+
+// validateFragmentWithSSHD 把片段落到插件数据目录的临时文件，跑真实 sshd -t。
+func validateFragmentWithSSHD(content string) sshdCheckResult {
+	if _, err := os.Stat(sshdBinary); err != nil {
+		return sshdCheckResult{Reason: "未找到 " + sshdBinary + "，无法执行 sshd -t"}
+	}
+	key, err := checkHostKey()
+	if err != nil {
+		return sshdCheckResult{Reason: "无法准备校验用主机密钥：" + err.Error()}
+	}
+	f, err := os.CreateTemp(filepath.Dir(key), ".kore-sshd-fragment-*.conf")
+	if err != nil {
+		return sshdCheckResult{Reason: "无法创建 staging 片段：" + err.Error()}
+	}
+	name := f.Name()
+	defer os.Remove(name)
+	if _, err := f.WriteString(content); err != nil {
+		f.Close()
+		return sshdCheckResult{Reason: "写入 staging 片段失败：" + err.Error()}
+	}
+	if err := f.Close(); err != nil {
+		return sshdCheckResult{Reason: "关闭 staging 片段失败：" + err.Error()}
+	}
+	code, out, err := runSSHDProbe(sshdBinary, "-t", "-h", key, "-f", name)
+	if err != nil {
+		return sshdCheckResult{Reason: "sshd -t 无法执行：" + err.Error()}
+	}
+	return sshdCheckResult{Supported: true, ExitCode: code, Output: out}
+}
+
+// effectiveSSHDConfig 对真实 /etc/ssh/sshd_config 跑 sshd -T，读取生效值。
+func effectiveSSHDConfig() sshdCheckResult {
+	if _, err := os.Stat(sshdBinary); err != nil {
+		return sshdCheckResult{Reason: "未找到 " + sshdBinary + "，无法执行 sshd -T"}
+	}
+	key, err := checkHostKey()
+	if err != nil {
+		return sshdCheckResult{Reason: "无法准备校验用主机密钥：" + err.Error()}
+	}
+	code, out, err := runSSHDProbe(sshdBinary, "-T", "-h", key, "-f", "/etc/ssh/sshd_config")
+	if err != nil {
+		return sshdCheckResult{Reason: "sshd -T 无法执行：" + err.Error()}
+	}
+	return sshdCheckResult{Supported: true, ExitCode: code, Output: out}
+}
+
+// parseEffectiveSSHD 把 sshd -T 的 "key value" 行解析为小写键表（同键取首个）。
+func parseEffectiveSSHD(out string) map[string]string {
+	m := make(map[string]string)
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		k, v, _ := strings.Cut(line, " ")
+		key := strings.ToLower(strings.TrimSpace(k))
+		if key == "" {
+			continue
+		}
+		if _, exists := m[key]; !exists {
+			m[key] = strings.TrimSpace(v)
+		}
+	}
+	return m
+}
+
+// expectedEffective 把加固请求翻译成期望的 sshd -T 生效键值。
+func expectedEffective(p hardeningApplyParams) map[string]string {
+	want := make(map[string]string)
+	if p.DisablePasswordAuth {
+		want["passwordauthentication"] = "no"
+	}
+	if p.DisableRootLogin {
+		want["permitrootlogin"] = "no"
+	}
+	if p.Port > 0 {
+		want["port"] = strconv.Itoa(p.Port)
+	}
+	if p.MaxAuthTries > 0 {
+		want["maxauthtries"] = strconv.Itoa(p.MaxAuthTries)
+	}
+	return want
+}
+
+// effectiveMismatches 返回「期望 vs 实际」不一致的可读清单（键排序保证稳定）。
+func effectiveMismatches(got, want map[string]string) []string {
+	keys := make([]string, 0, len(want))
+	for k := range want {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var out []string
+	for _, k := range keys {
+		actual, ok := got[k]
+		if !ok {
+			actual = "(未输出)"
+		}
+		if actual != want[k] {
+			out = append(out, fmt.Sprintf("%s 期望 %s，实际 %s", k, want[k], actual))
+		}
+	}
+	return out
+}
+
+// snapshotDropIn 记录写入前的 drop-in 状态：内容、是否存在、是否可读。
+// 不可读但存在时禁止自动删除，避免破坏管理员原配置。
+func snapshotDropIn() (content []byte, existed, readable bool) {
+	path := dropInDir() + dropInFileName
+	if _, err := os.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, true
+		}
+		return nil, true, false
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, true, false
+	}
+	return b, true, true
+}
+
+// rollbackWrittenDropIn 把 drop-in 恢复写入前状态：原本不存在 → 删除；原本存在且可读 → 写回原字节。
+func rollbackWrittenDropIn(before []byte, existed, readable bool) error {
+	switch {
+	case !existed:
+		if guardFileDelete == nil {
+			return errors.New("受控删除通道未注入")
+		}
+		out, err := guardFileDelete(rootActionSSHDDelete, dropInFileName)
+		if err != nil {
+			return err
+		}
+		if out.ExitCode != 0 {
+			return fmt.Errorf("受控删除 exit_code=%d：%s", out.ExitCode, strings.TrimSpace(out.Stderr))
+		}
+		return nil
+	case readable:
+		if guardFileWrite == nil {
+			return errors.New("受控写通道未注入，无法恢复原 drop-in")
+		}
+		out, err := guardFileWrite(rootActionSSHDWrite, dropInFileName, string(before))
+		if err != nil {
+			return err
+		}
+		if out.ExitCode != 0 {
+			return fmt.Errorf("恢复原 drop-in exit_code=%d：%s", out.ExitCode, strings.TrimSpace(out.Stderr))
+		}
+		return nil
+	default:
+		return errors.New("原 drop-in 已存在但不可读，未自动删除以免破坏原配置；请经 rollback-hardening 按账本回滚")
+	}
+}
+
+// verifyAndRollback 写后跑 sshd -T 复核；失败或不一致时自动回滚并返回原因。
+// 返回 verified=false 且 note 以「写后」开头表示复核失败（回滚成功时 rbErr=nil）。
+func verifyAndRollback(p hardeningApplyParams, before []byte, existed, readable bool) (verified bool, note string, rbErr error) {
+	eff := sshdEffectiveDump()
+	if !eff.Supported {
+		return false, "跳过写后复核：" + eff.Reason, nil
+	}
+	if eff.ExitCode != 0 {
+		rbErr = rollbackWrittenDropIn(before, existed, readable)
+		return false, "写后 sshd -T 校验失败：" + truncateText(eff.Output, 500), rbErr
+	}
+	got := parseEffectiveSSHD(eff.Output)
+	want := expectedEffective(p)
+	if mism := effectiveMismatches(got, want); len(mism) > 0 {
+		rbErr = rollbackWrittenDropIn(before, existed, readable)
+		return false, "写后生效值不符：" + strings.Join(mism, "；"), rbErr
+	}
+	notes := make([]string, 0, len(want))
+	for _, k := range sortedKeys(want) {
+		notes = append(notes, k+"="+want[k])
+	}
+	return true, "sshd -T 复核生效：" + strings.Join(notes, "，"), nil
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// truncateText 截断过长的命令输出，避免错误体过大。
+func truncateText(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
 }
 
 // rollbackHardeningParams 只接收管理员会话签发的一次性 confirm 令牌；插件不签发、

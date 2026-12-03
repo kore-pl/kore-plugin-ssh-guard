@@ -49,9 +49,37 @@ func parseHardeningResult(t *testing.T, resp *pluginapi.Response, target any) {
 	}
 }
 
+// stubSSHDChecks 替换 sshd 探针与删除通道，让单测脱离真实 /etc/ssh 与宿主 sshd。
+func stubSSHDChecks(t *testing.T, validate, effective sshdCheckResult, del fileDeleteFunc) {
+	t.Helper()
+	oldValidate, oldEffective, oldDelete := sshdValidateDrop, sshdEffectiveDump, guardFileDelete
+	sshdValidateDrop = func(string) sshdCheckResult { return validate }
+	sshdEffectiveDump = func() sshdCheckResult { return effective }
+	if del != nil {
+		guardFileDelete = del
+	}
+	t.Cleanup(func() {
+		sshdValidateDrop, sshdEffectiveDump, guardFileDelete = oldValidate, oldEffective, oldDelete
+	})
+}
+
+// stubDropInSnapshot 替换写入前快照，避免读到宿主真实 drop-in。
+func stubDropInSnapshot(t *testing.T, content []byte, existed, readable bool) {
+	t.Helper()
+	old := snapshotDropInFile
+	snapshotDropInFile = func() ([]byte, bool, bool) { return content, existed, readable }
+	t.Cleanup(func() { snapshotDropInFile = old })
+}
+
 // TestApplyReusesSuggestRenderAndWritesDropIn 证明 apply 只经 file_write 通道写、文本与 suggest 同源。
 func TestApplyReusesSuggestRenderAndWritesDropIn(t *testing.T) {
 	stubCurrentConfig(t, "Include /etc/ssh/sshd_config.d/*.conf\nPasswordAuthentication yes\n", nil)
+	stubSSHDChecks(t,
+		sshdCheckResult{Supported: true, ExitCode: 0},
+		sshdCheckResult{Supported: true, ExitCode: 0,
+			Output: "passwordauthentication no\nmaxauthtries 3\npermitrootlogin prohibit-password\n"},
+		nil)
+	stubDropInSnapshot(t, nil, false, true)
 	ch := &hardeningChan{}
 	oldWrite := guardFileWrite
 	guardFileWrite = ch.write
@@ -80,6 +108,9 @@ func TestApplyReusesSuggestRenderAndWritesDropIn(t *testing.T) {
 	if !strings.Contains(got.ReloadHint, "不重载") || !strings.Contains(got.SessionHint, "密钥") {
 		t.Fatalf("结果缺不重载/密钥会话提示：%+v", got)
 	}
+	if !got.Verified || !strings.Contains(got.VerifyNote, "sshd -T") || !strings.Contains(got.Precheck, "sshd -t") {
+		t.Fatalf("结果缺真实 sshd 校验证据：%+v", got)
+	}
 	if pluginapi.DefaultFileWriteOptions().SSHD.MaxDirectives <= 0 {
 		t.Fatal("pluginapi v0.4.0 应导出 SSHD 策略")
 	}
@@ -88,6 +119,10 @@ func TestApplyReusesSuggestRenderAndWritesDropIn(t *testing.T) {
 // TestApplyFailClosed 空建议 / 越界参数 / 通道不可用 / 非零退出码都必须拒绝且不写。
 func TestApplyFailClosed(t *testing.T) {
 	stubCurrentConfig(t, "", os.ErrNotExist)
+	stubSSHDChecks(t,
+		sshdCheckResult{Supported: true, ExitCode: 0},
+		sshdCheckResult{Supported: true, ExitCode: 0, Output: "passwordauthentication no\n"},
+		nil)
 	cases := []struct {
 		name   string
 		params string
@@ -119,6 +154,125 @@ func TestApplyFailClosed(t *testing.T) {
 	resp := &pluginapi.Response{Type: pluginapi.TypeResponse}
 	if perr := handleApplyHardening(json.RawMessage(`{"disable_password_auth":true}`), ch.write, resp); perr == nil || perr.Code != pluginapi.E_UPSTREAM {
 		t.Fatalf("非零退出码应 E_UPSTREAM，得到 %+v", perr)
+	}
+}
+
+// TestApplyPrecheckFailureDoesNotWrite 写前 sshd -t 非零必须零写入、零回滚。
+func TestApplyPrecheckFailureDoesNotWrite(t *testing.T) {
+	stubCurrentConfig(t, "", os.ErrNotExist)
+	stubSSHDChecks(t,
+		sshdCheckResult{Supported: true, ExitCode: 255, Output: `unsupported option "maybe"`},
+		sshdCheckResult{Supported: true, ExitCode: 0}, nil)
+	ch := &hardeningChan{}
+	resp := &pluginapi.Response{Type: pluginapi.TypeResponse}
+	perr := handleApplyHardening(json.RawMessage(`{"disable_password_auth":true}`), ch.write, resp)
+	if perr == nil || perr.Code != pluginapi.E_UPSTREAM {
+		t.Fatalf("写前校验失败应 E_UPSTREAM，得到 %+v", perr)
+	}
+	if len(ch.writeCalls) != 0 || resp.Result != nil {
+		t.Fatalf("写前校验失败不得写入或产生结果体：calls=%d result=%s", len(ch.writeCalls), string(resp.Result))
+	}
+	if !strings.Contains(string(perr.Detail), "unsupported option") {
+		t.Fatalf("detail 应带 sshd 原始输出：%s", string(perr.Detail))
+	}
+}
+
+// TestApplyVerifyMismatchRollsBackByDelete 写后生效值不符 → 原本不存在则受控删除并报错。
+func TestApplyVerifyMismatchRollsBackByDelete(t *testing.T) {
+	stubCurrentConfig(t, "", os.ErrNotExist)
+	ch := &hardeningChan{}
+	stubSSHDChecks(t,
+		sshdCheckResult{Supported: true, ExitCode: 0},
+		sshdCheckResult{Supported: true, ExitCode: 0, Output: "maxauthtries 6\n"},
+		ch.del)
+	stubDropInSnapshot(t, nil, false, true)
+	oldWrite := guardFileWrite
+	guardFileWrite = ch.write
+	t.Cleanup(func() { guardFileWrite = oldWrite })
+	resp := &pluginapi.Response{Type: pluginapi.TypeResponse}
+	perr := handleApplyHardening(json.RawMessage(`{"max_auth_tries":3}`), ch.write, resp)
+	if perr == nil || perr.Code != pluginapi.E_UPSTREAM {
+		t.Fatalf("复核不一致应 E_UPSTREAM，得到 %+v", perr)
+	}
+	if !strings.Contains(perr.Message, "已自动回滚") || !strings.Contains(perr.Message, "maxauthtries") {
+		t.Fatalf("错误体应说明已回滚与差异：%+v", perr)
+	}
+	if len(ch.deleteCalls) != 1 || ch.deleteCalls[0].name != dropInFileName || ch.deleteCalls[0].action != rootActionSSHDDelete {
+		t.Fatalf("应调用一次受控删除：%+v", ch.deleteCalls)
+	}
+	if !strings.Contains(string(perr.Detail), `"rolled_back":true`) {
+		t.Fatalf("detail 应标记 rolled_back=true：%s", string(perr.Detail))
+	}
+}
+
+// TestApplyVerifyMismatchRestoresOriginal 写前已有可读 drop-in → 复核失败必须写回原字节而非删除。
+func TestApplyVerifyMismatchRestoresOriginal(t *testing.T) {
+	stubCurrentConfig(t, "", os.ErrNotExist)
+	original := []byte("# 原配置\nMaxAuthTries 9\n")
+	ch := &hardeningChan{}
+	stubSSHDChecks(t,
+		sshdCheckResult{Supported: true, ExitCode: 0},
+		sshdCheckResult{Supported: true, ExitCode: 0, Output: "maxauthtries 6\n"},
+		ch.del)
+	stubDropInSnapshot(t, original, true, true)
+	oldWrite := guardFileWrite
+	guardFileWrite = ch.write
+	t.Cleanup(func() { guardFileWrite = oldWrite })
+	resp := &pluginapi.Response{Type: pluginapi.TypeResponse}
+	perr := handleApplyHardening(json.RawMessage(`{"max_auth_tries":3}`), ch.write, resp)
+	if perr == nil || perr.Code != pluginapi.E_UPSTREAM {
+		t.Fatalf("复核不一致应 E_UPSTREAM，得到 %+v", perr)
+	}
+	if len(ch.deleteCalls) != 0 {
+		t.Fatalf("已有原文件时不得删除：%+v", ch.deleteCalls)
+	}
+	if len(ch.writeCalls) != 2 {
+		t.Fatalf("应写入新片段再写回原字节，实际 %d 次：%+v", len(ch.writeCalls), ch.writeCalls)
+	}
+	if ch.writeCalls[1].content != string(original) {
+		t.Fatalf("恢复内容不是原字节：%q", ch.writeCalls[1].content)
+	}
+}
+
+// TestApplyVerifyUnreadableOriginalDoesNotDelete 原 drop-in 不可读时不得自动删除（防破坏原配置）。
+func TestApplyVerifyUnreadableOriginalDoesNotDelete(t *testing.T) {
+	stubCurrentConfig(t, "", os.ErrNotExist)
+	ch := &hardeningChan{}
+	stubSSHDChecks(t,
+		sshdCheckResult{Supported: true, ExitCode: 0},
+		sshdCheckResult{Supported: true, ExitCode: 0, Output: "maxauthtries 6\n"},
+		ch.del)
+	stubDropInSnapshot(t, nil, true, false)
+	resp := &pluginapi.Response{Type: pluginapi.TypeResponse}
+	perr := handleApplyHardening(json.RawMessage(`{"max_auth_tries":3}`), ch.write, resp)
+	if perr == nil || perr.Code != pluginapi.E_UPSTREAM {
+		t.Fatalf("回滚失败应 E_UPSTREAM，得到 %+v", perr)
+	}
+	if len(ch.deleteCalls) != 0 {
+		t.Fatalf("不可读原文件不得删除：%+v", ch.deleteCalls)
+	}
+	if !strings.Contains(perr.Message, "回滚未完成") {
+		t.Fatalf("错误体应明示回滚未完成：%+v", perr)
+	}
+}
+
+// TestApplyVerifySkippedWhenSSHDMissing sshd 缺失时如实标注跳过，不伪造 verified。
+func TestApplyVerifySkippedWhenSSHDMissing(t *testing.T) {
+	stubCurrentConfig(t, "", os.ErrNotExist)
+	stubSSHDChecks(t,
+		sshdCheckResult{Reason: "未找到 /usr/sbin/sshd，无法执行 sshd -t"},
+		sshdCheckResult{Reason: "未找到 /usr/sbin/sshd，无法执行 sshd -T"},
+		nil)
+	stubDropInSnapshot(t, nil, false, true)
+	ch := &hardeningChan{}
+	resp := &pluginapi.Response{Type: pluginapi.TypeResponse}
+	if perr := handleApplyHardening(json.RawMessage(`{"max_auth_tries":3}`), ch.write, resp); perr != nil {
+		t.Fatalf("sshd 缺失不应阻断写入：%+v", perr)
+	}
+	var got hardeningApplyResult
+	parseHardeningResult(t, resp, &got)
+	if got.Verified || !strings.Contains(got.Precheck, "跳过") || !strings.Contains(got.VerifyNote, "跳过") {
+		t.Fatalf("sshd 缺失应如实标注跳过：%+v", got)
 	}
 }
 

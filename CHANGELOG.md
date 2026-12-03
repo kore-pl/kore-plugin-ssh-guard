@@ -5,6 +5,23 @@
 
 ## [未发布]
 
+## [0.7.0] - 2026-12-04
+
+### 新增（真实 sshd 校验 + 失败回滚 + 环境盘点）
+
+- `apply-hardening` 接入真实 sshd 校验：写前把渲染片段落到插件数据目录的临时文件，以非 root 执行
+  `/usr/sbin/sshd -t -h <临时主机密钥> -f <staging>`；非 0 直接拒绝且零写入。写后对
+  `/etc/ssh/sshd_config` 执行 `sshd -T`，逐项复核 `passwordauthentication` / `permitrootlogin` /
+  `port` / `maxauthtries`；不符或解析失败时自动回滚——原本不存在则经受控删除移除，原本可读则写回原字节，
+  原本存在但不可读则拒绝破坏性删除并明示需走账本回滚。结果新增 `verified` / `verify_note` / `precheck`
+  / `rolled_back` 字段。全程不 reload/restart sshd。
+- 新增只读方法 `ssh-guard.environment`（D1/D3/D5/D10）：sshd 路径与版本（`sshd -V`）、服务
+  `systemctl is-active ssh|sshd`、`sshd -T` 生效子集与监听端口、主配置可读性与
+  `sshd_config.d` Include 检测、发行版升级提示；`control_supported=false` 并说明 sshd 是受保护服务
+  （ADR-0073）。`method_capabilities` 声明为 `system:read`。
+- 新增真实宿主机证据脚本 `tests/real/dropin-e2e.sh` 与记录 `docs/DROPIN-EVIDENCE.md`：
+  合法片段 `sshd -t` exit 0、`sshd -T` 生效值 6→3、删除后恢复 6；坏片段 exit 255 后清理恢复 0；未 reload。
+
 ### 修复（声明与事实对齐，task-98）
 
 - README / CHANGELOG 订正 0.6.0 的失实表述：故障注入实际是**三类已测 + cgroup 待补**（不是「四类齐备」）；`depth_level = production` 是**元数据轴**，产品分级仍为**基础级**（`PLUGIN-CATALOG §6.1 ②` 故障四类未达标 + G14 真写宿主未执行），名录维持 18 生产级 / 2 基础级。
