@@ -63,9 +63,46 @@ PASS: 合法片段 exit=0 / 坏片段 exit=255 / 删除后恢复 exit=0；未 re
 单测用替身覆盖三类路径（`hardening_test.go`）：
 写前失败零写入、写后生效值不符自动回滚（删除新文件 / 写回原字节）、原文件不可读时拒绝破坏性删除。
 
-## 3. 边界与未覆盖
+## 3. 插件进程真机验证（environment，非替身）
 
-- 本证据是**单机真机**（非跨发行版矩阵）；RHEL/SUSE/自定义 sshd 布局未逐个取证。
+`GOWORK=off go test -run TestEnvironmentRealHostProcess -v ./tests/boundary`（真二进制 + 真实宿主）：
+
+```
+sshd=OpenSSH_10.2p1 Ubuntu-2ubuntu3.8, OpenSSL 3.5.5 27 Jan 2026
+unit=ssh state=active port=22 include=true note=""
+effective=map[kbdinteractiveauthentication:no maxauthtries:6 passwordauthentication:yes
+             permitrootlogin:prohibit-password port:22 pubkeyauthentication:yes]
+PASS
+```
+
+覆盖：`sshd -V` 版本、`systemctl is-active ssh` 状态、`sshd -T` 生效子集与端口、主配置 Include 检测；
+`control_supported=false` 且原因含 ADR-0073。无 `/usr/sbin/sshd` 的环境自动 `t.Skip`，不伪造结果。
+
+## 4. 跨发行版取证（容器）
+
+| 发行版 / sshd | Include 位置 | 写后 `sshd -t` | 写后生效值 | 删除后 | 坏片段 |
+| --- | --- | --- | --- | --- | --- |
+| Ubuntu 26.04 / OpenSSH_10.2p1 | 主配置顶部 | 0 | `maxauthtries 3` | 6 | 255 |
+| Rocky Linux 9 / OpenSSH_9.9p1 | `Include /etc/ssh/sshd_config.d/*.conf`（第 15 行） | 0 | 3 | 6 | 255 |
+| openSUSE Leap 15.6 / OpenSSH_9.6p1 | `/etc/ssh/sshd_config.d/*.conf` + `/usr/etc/ssh/sshd_config.d/*.conf` | 0 | 3 | 6 | 255 |
+
+自定义「无 Include」对照（Rocky，drop-in 已存在）：
+
+```
+== no-include config: sshd -t ==
+rc=0
+== no-include effective ==
+maxauthtries 6      # drop-in 未生效（主配置没有 Include）
+== with include effective ==
+maxauthtries 3
+```
+
+结论：drop-in 写盘与语法校验在三类布局都成立；但**无 Include 时 drop-in 静默不生效**，
+这正是插件写后 `sshd -T` 复核并自动回滚的触发条件，不会报「加固成功」。
+
+## 5. 边界与未覆盖
+
+- 跨发行版取证是**容器**（无 systemd/PAM 长时验证），不是完整真机安装；SUSE 双 Include 路径只验证了 `/etc` 侧。
 - 未执行 reload，因此未证明「运行中的 sshd 进程已切换配置」；只证明落盘配置可解析且 `-T` 生效值正确。
 - 自动回滚在插件侧完成；内核账本回滚（`rollback-hardening`）仍由既有 root-action 链路负责，本证据未重复验证内核侧。
 - `sshd -t` 只证明语法/可解析，不证明安全；安全门仍是内核 `sshd.dropin.v1` allowlist。

@@ -30,13 +30,14 @@ kore 的 **SSH 加固插件**（配置审计 + 攻击统计 + 封禁视图）。
 | `ssh-guard.bans {source?}` / `bans` | 当前封禁/可疑 IP 清单：fail2ban 经 root 通道可读时取 sshd jail；否则按可疑阈值从日志推断 |
 | `ssh-guard.config.get` / `config.get` | 读运行配置（日志路径 / 日志源 / 可疑阈值 / 原始行上限） |
 | `ssh-guard.config.set {...}` / `config.set` | 进程内改写运行配置（校验后生效；lazy 生命周期**不落盘**，进程退出回到环境变量/缺省值） |
+| `ssh-guard.environment` / `environment` | **只读环境盘点（0.7.0，D1/D3/D5/D10）**：sshd 路径与版本（`sshd -V`）、服务状态（`systemctl is-active ssh\|sshd`）、`sshd -T` 生效子集与监听端口、主配置可读性与 `sshd_config.d` Include 检测、发行版升级提示；`control_supported=false` 并说明 sshd 为受保护服务（ADR-0073），不启停/重载 |
 | `ssh-guard.ban.add {ip, confirm}` / `ban.add` | **真实封禁**：经 `fail2ban-banip` root 动作执行 `fail2ban-client set sshd banip <ip>`；不可逆动作，必须带一次性 `confirm` 令牌；执行后回读封禁清单（`verified`）。**白名单 IP 直接拒绝（`E_CONFLICT`）**，命令不下发 |
 | `ssh-guard.ban.remove {ip}` / `ban.remove` | **真实解封**：经 `fail2ban-unbanip` root 动作执行 `fail2ban-client set sshd unbanip <ip>`；恢复性动作，无需令牌；执行后回读（`verified`） |
 | `ssh-guard.ban.list {limit?, offset?, address?, source?}` / `ban.list` | **可分页封禁清单（0.4.0 起为真实实现）**：每条给 `address` / `source`（`fail2ban` 真封 · `log` 日志推断）/ `rule`（触发规则）/ `banned_at` + `banned_at_source`（`observed` 本插件亲测 · `log` 推断 · `unknown`）/ `remaining_s`（未知为 null，不编造）/ `whitelisted`；`whitelisted` 字段统计"白名单里却仍被封着"的条数 |
 | `ssh-guard.whitelist` / `whitelist` | **白名单现状（只读）**：`{entries[], count, persisted, path, candidates[], current_ip, current_whitelisted, banned_whitelisted[], log_source}`；`candidates` 是最近成功 SSH 登录的来源 IP（"你的 IP 是哪条"的候选），`banned_whitelisted` 是自锁告警 |
 | `ssh-guard.whitelist.add {ip, note?}` / `whitelist.add` | 加入白名单（保护性配置，无需 confirm 令牌；幂等）。落盘 `<KORE_PLUGIN_DATA>/whitelist.json`（0600，临时文件 + rename）；返回 `{ip, added, whitelist}` |
 | `ssh-guard.whitelist.remove {ip}` / `whitelist.remove` | 移出白名单（幂等）；返回 `{ip, removed, whitelist}` |
-| `ssh-guard.suggest` / `suggest` | **只读建议态（dry_run=true，不写宿主）**：按 `{disable_password_auth?, disable_root_login?, port?, max_auth_tries?}` 渲染 `/etc/ssh/sshd_config.d/kore.conf` 建议文本，并返回 `path_hint`、`diff_from_current`（可读主配置时）、`risk[]`（含回滚说明）、`apply_commands[]`（cp -a 备份 → install/tee 写入 → `sshd -t` → `systemctl reload sshd`）、`verify_commands[]`（`sshd -T`） |
+| `ssh-guard.suggest` / `suggest` | **只读建议态（dry_run=true，不写宿主）**：按 `{disable_password_auth?, disable_root_login?, port?, max_auth_tries?}` 渲染 `/etc/ssh/sshd_config.d/kore-ssh-guard-hardening.conf` 建议文本，并返回 `path_hint`、`diff_from_current`（可读主配置时）、`risk[]`（含回滚说明）、`apply_commands[]`（cp -a 备份 → install/tee 写入 → `sshd -t` → `systemctl reload sshd`）、`verify_commands[]`（`sshd -T`） |
 | `kore.ping` / `kore.reload` / `kore.shutdown` | 协议必选方法；`kore.reload` 无外部配置，`config_digest` 为空 |
 
 ### 防护源检测（status.protection）
@@ -128,10 +129,8 @@ ssh-guard.ban.remove {"ip":"203.0.113.7"}
 
 | 类别 | 方法 | 能力 |
 | --- | --- | --- |
-| 只读（6） | `status` / `attempts` / `bans` / `ban.list` / `suggest` / `config.get` | `system:read` |
-| 只读（0.4.0 新增） | `whitelist` | `system:read` |
-| 写（0.4.0 新增） | `whitelist.add` / `whitelist.remove` | `system:admin` |
-| 写（3） | `ban.add` / `ban.remove` / `config.set` | `system:admin` |
+| 只读（8） | `status` / `attempts` / `bans` / `ban.list` / `suggest` / `config.get` / `whitelist` / `environment`（0.7.0 新增） | `system:read` |
+| 写（5） | `ban.add` / `ban.remove` / `config.set` / `whitelist.add` / `whitelist.remove` | `system:admin` |
 
 收益：只读调用（含配置读取）按 `system:read` 判定，不再按插件级 `system:admin` 写 `invoke.*` 审计
 （§3.5 #12）；写方法仍按 admin 审计。`method_capabilities` 与 `methods.go` 的 `businessVerb` 白名单

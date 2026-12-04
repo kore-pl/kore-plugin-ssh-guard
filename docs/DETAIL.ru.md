@@ -14,9 +14,10 @@ Protocol `kore.plugin.v1`, `lifecycle=lazy`, `depth_level=production`, `requires
 - `attempts`: parses the last 1 MiB of `/var/log/auth.log` (or journalctl) for attack statistics; usernames are masked as `***` and IP addresses are the only sensitive values shown.
 - `bans` / `ban.list`: current banned / suspicious IPs with source, rule, observation time and whitelist-conflict warnings; the `whitelist` family manages a 0600 on-disk whitelist.
 - `suggest`: read-only advisory mode (dry_run=true, no host writes), producing suggested sshd_config.d text, risks, apply commands and verification commands.
+- `environment`: инвентаризация окружения только для чтения (версия sshd, состояние службы, действующая конфигурация `sshd -T`, Include основной конфигурации, подсказка об обновлении); никогда не запускает/останавливает/перезагружает sshd.
 - `ban.add` / `ban.remove`: really executed via `fail2ban-banip` / `fail2ban-unbanip` root actions; banning is irreversible, requires a one-time confirm token, and whitelisted IPs are refused. The plugin itself never escalates and bundles no fail2ban / iptables / nftables / sshd.
 
 ## Install and verification
 
-`make check` is the local gate; `make dist` produces a bit-for-bit reproducible `dist/ssh-guard-0.4.0.tar.gz`. Real privileged e2e still requires a root + systemd environment; unit tests cover argv and read-back via a stub channel.
+`make check` is the local gate; `make dist` produces a bit-for-bit reproducible `dist/ssh-guard-0.7.0.tar.gz`. Real privileged e2e still requires a root + systemd environment; unit tests cover argv and read-back via a stub channel.
 Report vulnerabilities privately per SECURITY.md; MIT license; contributions: CONTRIBUTING.md.
